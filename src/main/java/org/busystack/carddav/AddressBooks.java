@@ -421,10 +421,50 @@ class AddressBooks {
     return new Reply(result.status(),result.body());
   }
 
+  private List<Book> visibleBooks(UUID owner) {
+    return db.query("""
+            SELECT b.* FROM public.address_books b WHERE b.owner_id=? OR EXISTS
+             (SELECT FROM public.address_effective_access a WHERE a.account_id=? AND a.book_id=b.id)
+            ORDER BY b.name,b.owner_id
+            """,books(owner),owner,owner);
+  }
+
+  private void matchCards(PrincipalDirectory.MemberMatch match,Element multi,UUID actor,Book book) {
+    db.query("SELECT * FROM public.address_objects WHERE book_id=? ORDER BY name",ps->{
+      ps.setObject(1,book.id());
+      ps.setFetchSize(8);
+    },(org.springframework.jdbc.core.RowCallbackHandler)rs->{
+      var item=entry(rs,0);
+      var href=url(book)+DavUris.encode(item.name());
+      match.member(multi,href,
+          (parent,selection)->describe(parent,actor,href,selection,book,item,false));
+    });
+  }
+
   private Reply directoryReport(HttpServletRequest req,UUID actor,List<String> path,
       Book book,Entry item,Element report) {
     var directory=directory(actor);
     var depths=Collections.list(req.getHeaders("Depth"));
+    if(is(report,DAV,"principal-match")){
+      if(item!=null) throw new DavException(403,d("supported-report"));
+      var match=directory.memberMatch(report,depths);
+      var multi=add(document(),d("multistatus"));
+      if (path.isEmpty()) {
+        match.member(multi,directory.href(null),(parent,props)->directory.describe(parent,null,props,0));
+        match.principals(multi);
+        match.member(multi,home(actor),(parent,props)->describe(parent,actor,home(actor),props,null,null,false));
+      }
+      if (!match.self()) {
+        if(book!=null) matchCards(match,multi,actor,book);
+        else for(var child:visibleBooks(actor)) {
+          if(!child.rights.read()) continue;
+          match.member(multi,url(child),
+              (parent,props)->describe(parent,actor,url(child),props,child,null,false));
+          matchCards(match,multi,actor,child);
+        }
+      }
+      return new Reply(207,multi);
+    }
     if(is(report,DAV,"expand-property")){
       var expansion=new ExpandProperty(report);
       var multi=add(document(),d("multistatus"));
@@ -485,11 +525,7 @@ class AddressBooks {
           describe(root,owner,href+DavUris.encode(item.name()),request,book,item,false);
         });
       } else if(href.equals(home(owner))) {
-        for(var child:db.query("""
-            SELECT b.* FROM public.address_books b WHERE b.owner_id=? OR EXISTS
-             (SELECT FROM public.address_effective_access a WHERE a.account_id=? AND a.book_id=b.id)
-            ORDER BY b.name,b.owner_id
-            """,books(owner),owner,owner)){
+        for(var child:visibleBooks(owner)){
           if(child.rights.read())
             walk(root,owner,List.of("addressbooks",child.rights.owner().toString(),child.name()),child,null,request,depth-1);
         }
@@ -561,7 +597,7 @@ class AddressBooks {
           case "supported-report-set" -> {
             var reports=add(props,key);
             for(var reportName:PrincipalDirectory.REPORTS)
-              if(!reportName.equals(d("principal-match")))
+              if(item==null||!reportName.equals(d("principal-match")))
                 add(add(add(reports,d("supported-report")),d("report")),reportName);
             if(book!=null)for(var reportName:List.of(card("addressbook-multiget"),card("addressbook-query"),d("sync-collection"))){
               if(item==null||!reportName.equals(d("sync-collection")))

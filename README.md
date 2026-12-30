@@ -33,7 +33,18 @@ Verify the Actions ZIP digest from the run, then inspect the receipt and
 SOURCE. To repeat acceptance, check out that exact commit, place the ZIP
 contents in target/candidate, verify the inventory there, set unique numeric
 GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT values, and run
-`bash scripts/verify-package.sh` followed by `bash scripts/verify-browser.sh`.
+the following commands from that checkout.
+
+```bash
+bash scripts/verify-package.sh
+bash scripts/verify-browser.sh direct
+bash scripts/verify-browser.sh root
+bash scripts/verify-browser.sh proxy
+```
+
+Each browser run uses a fresh deployment. The proxy mode starts a pinned
+nginx container with a trusted TLS upstream and the original request URI.
+The other two modes exercise the packaged TLS connector directly.
 Use disposable isolated volumes. The scripts remove their own fixtures.
 
 Before an update, stop all writers, back up the private deployment and

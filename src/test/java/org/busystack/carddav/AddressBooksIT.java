@@ -272,6 +272,16 @@ class AddressBooksIT {
         +"<current-user-privilege-set/></prop></propfind>";
     assertThat(sendAs("PROPFIND",file,selector,bobAuth,"Depth","0").body())
         .contains("inherited",alice.toString(),bob.toString()).doesNotContain("write-content");
+    String byOwner="<principal-match xmlns='DAV:'><principal-property><owner/></principal-property>"
+        +"<prop><displayname/><getetag/></prop></principal-match>";
+    var own=sendAs("REPORT",book,byOwner,aliceAuth,"Depth","0");
+    assertThat(own.statusCode()).isEqualTo(207);
+    assertThat(own.body()).contains("a.vcf","b.vcf","getetag").doesNotContain("address-data");
+    assertThat(sendAs("REPORT",book,byOwner,bobAuth).body()).doesNotContain("a.vcf","b.vcf");
+    assertThat(sendAs("REPORT",book,byOwner.replace("<owner/>","<current-user-principal/>"),bobAuth)
+        .body()).contains("a.vcf","b.vcf");
+    assertThat(sendAs("REPORT",book,byOwner,aliceAuth,"Depth","1").statusCode()).isEqualTo(400);
+    assertThat(sendAs("REPORT",file,byOwner,aliceAuth).body()).contains("supported-report");
     String unchanged=token(page(book,""));
     assertThat(sendAs("ACL",book,read.replace("grant","deny"),aliceAuth).body()).contains("grant-only");
     assertThat(token(page(book,""))).isEqualTo(unchanged);
@@ -290,6 +300,7 @@ class AddressBooksIT {
     var continuation=first.replace("</sync-token>",cursor+"</sync-token>");
     jdbc.update("DELETE FROM public.sharing_group_members WHERE group_id=?",group);
     assertThat(sendAs("REPORT",book,continuation,bobAuth).statusCode()).isEqualTo(404);
+    assertThat(sendAs("REPORT",book,byOwner,bobAuth).statusCode()).isEqualTo(404);
     assertThat(sendAs("GET",file,"",bobAuth).statusCode()).isEqualTo(404);
     jdbc.update("INSERT INTO public.sharing_group_members(group_id,account_id) VALUES (?,?)",group,bob);
     assertThat(sendAs("REPORT",book,continuation,bobAuth).body()).contains("valid-sync-token");
