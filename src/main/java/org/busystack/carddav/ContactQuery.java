@@ -67,6 +67,7 @@ final class ContactQuery {
 
   static byte[] convert(byte[] content,String version){
     try{
+      VCardRules.requireRepresentable(Contact.parse(content), version);
       var model=Ezvcard.parse(new String(content,StandardCharsets.UTF_8)).first();
       if(version.equals("3.0")&&model.getStructuredName()==null)
         model.setStructuredName(new ezvcard.property.StructuredName());
@@ -77,7 +78,7 @@ final class ContactQuery {
         throw new IllegalArgumentException("Conversion lost identity");
       return rendered;
     }catch(IllegalArgumentException|DavException invalid){
-      throw new DavException(403,card("supported-address-data"));
+      throw VCardRules.conversion();
     }
   }
 
@@ -148,25 +149,7 @@ final class ContactQuery {
       else if(is(part,NS,"param-filter")){
         String name=part.getAttribute("name");
         if(name.isBlank())throw invalid();
-        var parameters=new ArrayList<String>();
-        String raw=field.raw();
-        int semicolon=Contact.delimiter(raw,';');
-        while(semicolon>=0) {
-          raw=raw.substring(semicolon+1);
-          semicolon=Contact.delimiter(raw,';');
-          String pair=semicolon<0?raw:raw.substring(0,semicolon);
-          int equal=pair.indexOf('=');
-          if(equal<=0||!pair.substring(0,equal).equalsIgnoreCase(name))continue;
-          String rest=pair.substring(equal+1);
-          int comma;
-          do{
-            comma=Contact.delimiter(rest,',');
-            String value=comma<0?rest:rest.substring(0,comma);
-            if(value.length()>=2&&value.startsWith("\"")&&value.endsWith("\""))value=value.substring(1,value.length()-1);
-            parameters.add(value.replace("^^","\0").replace("^'","\"").replace("^n","\n").replace('\0','^'));
-            rest=rest.substring(comma+1);
-          }while(comma>=0);
-        }
+        var parameters=VCardRules.parameters(field.raw()).getOrDefault(name.toUpperCase(Locale.ROOT),List.of());
         var match=child(part,NS,"text-match");
         if(child(part,NS,"is-not-defined")!=null)values.add(parameters.isEmpty());
         else values.add(match==null?!parameters.isEmpty():parameters.stream().anyMatch(v->textMatch(match,v)));

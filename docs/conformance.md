@@ -9,7 +9,14 @@ the README. `AddressBooksIT` runs an HTTPS server at /team with
 PostgreSQL 18.6 and local application credentials.
 The separate package tests load the built image. The browser fixture uses
 a trusted test CA, Chromium, virtual WebAuthn and a single TLS connector.
-It starts without a provider, then adds the pinned Keycloak realm.
+For each fresh Compose project the browser runner starts without a provider,
+then adds the pinned Keycloak realm. CI runs it at the HTTPS origin root,
+directly at /team and through nginx at /team. The proxy verifies the upstream
+TLS chain and name, preserves the request URI and sets a fixed Host header.
+The root and proxy jobs require exact issuer, authorization and token URLs and
+the CardDAV 308 destination at the origin.
+All three check absolute current-user-principal hrefs and run the browser,
+device credential, local PKCE and real-provider scenarios independently.
 
 ## Shared requirements
 
@@ -35,6 +42,18 @@ It starts without a provider, then adds the pinned Keycloak realm.
 | RFC 6352 §§7,8.1,8.6,10.6 | Explicit PROPFIND advertises query, multiget and expansion on both resources. allprop omits special capabilities. Truncation includes a 507 response. | reportDiscoveryPreconditionsAndLimitedQueriesOnBooksAndMembers |
 | RFC 6352 §§8.3,8.6–8.7,10.5, [RFC 4790 §4.2](https://www.rfc-editor.org/rfc/rfc4790#section-4.2), [RFC 5051 §2](https://www.rfc-editor.org/rfc/rfc5051#section-2) | Contact.collate applies titlecase then compatibility decomposition per code point by default. ASCII folding changes only a–z. ContactQuery checks each property occurrence including group selectors, parameter lists, boolean tests, negation and the four match operations. Unsupported collations give 403 even without candidates. Query requires Depth, multiget requires 0. | groupedFiltersProjectionAndExtendedVcardFieldsKeepTheWholeObjectValidator, reportDiscoveryPreconditionsAndLimitedQueriesOnBooksAndMembers |
 | [RFC 6868 §3](https://www.rfc-editor.org/rfc/rfc6868#section-3), [RFC 9554](https://www.rfc-editor.org/rfc/rfc9554), [RFC 9555](https://www.rfc-editor.org/rfc/rfc9555), [RFC 9982](https://www.rfc-editor.org/rfc/rfc9982) | Parameter matching decodes caret sequences. The original data and same-version projections preserve additional N and ADR components, PRONOUNS and JSCOMPS. The optional JSContact UID rule does not remove the CardDAV UID requirement. | groupedFiltersProjectionAndExtendedVcardFieldsKeepTheWholeObjectValidator |
+| [RFC 6352 §§5.1.1,8.7.2](https://datatracker.ietf.org/doc/html/rfc6352#section-5.1.1) | VCardRules refuses downgrades that would drop group membership or extended name and address components. A conversion failure produces 415 with supported-address-data-conversion on GET or the individual DAV response. Other requested cards remain usable. | failedConversionsStayLocalToOneResponseAndKeepTheSourceIntact |
+| [RFC 6350 §§5.4,6.6.5,10.1](https://datatracker.ietf.org/doc/html/rfc6350#section-5.4) | VCardRules checks UTF-8 and media version, counts alternate structured names by ALTID and requires group kind for MEMBER. Rejected replacements leave bytes, ETag and sync token unchanged. | mediaParametersAndCardinalityAreCheckedBeforeUpdatingTheVersion |
+
+## RFC 6352 errata
+
+[The RFC Editor records](https://errata.rfc-editor.org/search/?rfc_number=6352)
+were reviewed on 30 December 2026. Verified erratum 4784 corrects the
+namespace in §10.4 to CARDDAV. AddressBooks and ContactQuery use that
+namespace for address-data. Erratum 4610 is reported. Section 8.7 still
+requires Depth 0 for addressbook-multiget despite the contradictory examples.
+The grouped filter and projection test accepts Depth 0 and rejects Depth 1.
+The report discovery test checks that address-data is absent from allprop.
 
 ## Qualification boundary
 

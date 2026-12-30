@@ -469,4 +469,64 @@ class AddressBooksIT {
           """,String.class,alice)).isEqualTo(edit.get().statusCode()==204?"A":"B");
     }
   }
+
+  @Test
+  void failedConversionsStayLocalToOneResponseAndKeepTheSourceIntact() throws Exception {
+    String book=home+"representations/", group=book+"group.vcf", person=book+"person.vcf";
+    createBook(book);
+    String card=contact(UUID.randomUUID().toString()).replace("FN:Test",
+        "KIND:group\r\nFN:Working Group\r\nMEMBER:urn:uuid:"+UUID.randomUUID());
+    var created=sendAs("PUT",group,card,aliceAuth,"Content-Type","text/vcard;version=\"4.0\"");
+    assertThat(created.statusCode()).isEqualTo(201);
+    var tag=created.headers().firstValue("ETag").orElseThrow();
+    assertThat(sendAs("PUT",person,contact(UUID.randomUUID().toString()),aliceAuth).statusCode()).isEqualTo(201);
+    String watermark=token(page(book,token(page(book,""))));
+    var conversion=sendAs("GET",group,"",aliceAuth,"Accept","text/vcard;version=3.0");
+    assertThat(conversion.statusCode()).isEqualTo(415);
+    assertThat(conversion.body()).contains("supported-address-data-conversion").doesNotContain("Working Group");
+    String request="<c:addressbook-multiget xmlns='DAV:' xmlns:c='urn:ietf:params:xml:ns:carddav'>"
+        +"<prop><getetag/><c:address-data version='3.0'/></prop><href>/team/dav"+group+"</href>"
+        +"<href>/team/dav"+person+"</href></c:addressbook-multiget>";
+    var response=sendAs("REPORT",book,request,aliceAuth,"Depth","0");
+    assertThat(response.statusCode()).isEqualTo(207);
+    var xml=org.busystack.dav.protocol.DavXml.parse(response.body().getBytes(StandardCharsets.UTF_8));
+    var members=org.busystack.dav.protocol.DavXml.children(xml,"DAV:","response");
+    assertThat(members).hasSize(2);
+    assertThat(members.getFirst().getTextContent()).contains("group.vcf","415 Unsupported Media Type")
+        .doesNotContain("200 OK","Working Group");
+    assertThat(members.getFirst().getElementsByTagNameNS(Contact.NS,"supported-address-data-conversion")
+        .getLength()).isEqualTo(1);
+    assertThat(members.getLast().getTextContent()).contains("person.vcf","200 OK","VERSION:3.0");
+    var preserved=sendAs("GET",group,"",aliceAuth);
+    assertThat(preserved.body()).isEqualTo(card);
+    assertThat(preserved.headers().firstValue("ETag")).contains(tag);
+    assertThat(token(page(book,watermark))).isEqualTo(watermark);
+  }
+
+  @Test
+  void mediaParametersAndCardinalityAreCheckedBeforeUpdatingTheVersion() throws Exception {
+    String book=home+"admission/", person=book+"person.vcf";
+    createBook(book);
+    String card=contact(UUID.randomUUID().toString()).replace("FN:Test",
+        "FN:Jane\r\nN;ALTID=1;LANGUAGE=en:Doe;Jane;;;\r\nN;ALTID=1;LANGUAGE=fr:Doe;Jeanne;;;");
+    var created=sendAs("PUT",person,card,aliceAuth,"Content-Type","text/vcard;version=4.0;charset=UTF-8");
+    assertThat(created.statusCode()).isEqualTo(201);
+    String watermark=token(page(book,""));
+    for(String type:List.of("text/vcard;version=3.0","text/vcard;charset=iso-8859-1")) {
+      var response=sendAs("PUT",person,card,aliceAuth,"Content-Type",type);
+      assertThat(response.statusCode()).isEqualTo(403);
+      assertThat(response.body()).contains("supported-address-data");
+    }
+    for(String bad:List.of(card.replace("ALTID=1;LANGUAGE=fr","ALTID=2;LANGUAGE=fr"),
+        card.replace("Jane;;;","Jane;"),card.replace("FN:Jane","FN:Jane\r\nMEMBER:urn:uuid:"+UUID.randomUUID()),
+        card.replace("FN:Jane","FN:Jane\r\nEMAIL;TYPE:a@example.org"))) {
+      var response=sendAs("PUT",person,bad,aliceAuth);
+      assertThat(response.statusCode()).isEqualTo(403);
+      assertThat(response.body()).contains("valid-address-data");
+    }
+    var preserved=sendAs("GET",person,"",aliceAuth);
+    assertThat(preserved.body()).isEqualTo(card);
+    assertThat(preserved.headers().firstValue("ETag")).isEqualTo(created.headers().firstValue("ETag"));
+    assertThat(token(page(book,watermark))).isEqualTo(watermark);
+  }
 }

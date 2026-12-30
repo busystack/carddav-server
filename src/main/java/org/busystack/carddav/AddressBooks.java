@@ -267,7 +267,7 @@ class AddressBooks {
         db.update("DELETE FROM public.address_objects WHERE id=?",existing.id());
         change(book,existing.name(),null,null,null);
       }
-      return put(owner,target,destination.getLast(),previous,existing.content(),existing.dead());
+      return put(owner,target,destination.getLast(),previous,existing.content(),existing.dead(),null);
     }
     if(method.equals("DELETE")){
       if(member){
@@ -280,7 +280,7 @@ class AddressBooks {
     if(method.equals("PUT")) {
       if(r.getContentType()!=null&&!r.getContentType().split(";",2)[0].trim().equalsIgnoreCase("text/vcard"))
         throw new DavException(403,card("supported-address-data"));
-      return put(owner,book,path.getLast(),existing,body,existing==null?null:existing.dead());
+      return put(owner,book,path.getLast(),existing,body,existing==null?null:existing.dead(),r.getContentType());
     }
     if(method.equals("GET")||method.equals("HEAD")){
       String version=ContactQuery.negotiate(Collections.list(r.getHeaders("Accept")),existing.version());
@@ -364,8 +364,9 @@ class AddressBooks {
     return DAV.equals(key.getNamespaceURI())||NS.equals(key.getNamespaceURI());
   }
 
-  private Reply put(UUID owner,Book book,String name,Entry existing,byte[] bytes,byte[] dead){
+  private Reply put(UUID owner,Book book,String name,Entry existing,byte[] bytes,byte[] dead,String media){
     var card=Contact.parse(bytes);
+    VCardRules.admit(card,media);
     var collisions=db.queryForList("SELECT name FROM public.address_objects WHERE book_id=? AND ((uid=? AND name<>?) OR (name=? AND uid<>?))",
         String.class,book.id(),card.uid(),name,name,card.uid());
     if (!collisions.isEmpty()) throw new DavException(403,card("no-uid-conflict"),
@@ -522,6 +523,18 @@ class AddressBooks {
       var include=request==null?null:child(request,DAV,"include");
       if(include!=null)for(var prop:children(include))requested.add(name(prop));
     }
+    String projection=null;
+    if(report && item!=null && explicit!=null && requested.contains(card("address-data"))){
+      try {
+        projection=ContactQuery.render(required(explicit,NS,"address-data"),item.content(),item.version());
+      } catch (DavException failure) {
+        if(!card("supported-address-data-conversion").equals(failure.condition())) throw failure;
+        // RFC 6352 §§5.1.1 and 8.7.2. This response is a failure, its siblings can succeed.
+        text(response,d("status"),"HTTP/1.1 415 Unsupported Media Type");
+        add(add(response,d("error")),failure.condition());
+        return;
+      }
+    }
     for(boolean found:new boolean[]{true,false}){
       var keys=requested.stream().filter(k->supported.contains(k)==found).toList();
       if(keys.isEmpty()&&(!requested.isEmpty()||!found))continue;
@@ -573,7 +586,7 @@ class AddressBooks {
           case "getcontentlength" -> text(props,key,Long.toString(item.content().length));
           case "address-data" -> {
             var selection=required(explicit,NS,"address-data");
-            var data=text(props,key,ContactQuery.render(selection,item.content(),item.version()));
+            var data=text(props,key,projection);
             data.setAttribute("content-type","text/vcard");
             data.setAttribute("version",ContactQuery.version(selection));
           }
