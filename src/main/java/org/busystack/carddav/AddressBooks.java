@@ -1,0 +1,380 @@
+package org.busystack.carddav;
+
+import static org.busystack.carddav.Contact.NS;
+import static org.busystack.carddav.Contact.card;
+import static org.busystack.dav.protocol.DavXml.*;
+
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import java.io.IOException;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.util.*;
+import javax.xml.namespace.QName;
+import org.busystack.dav.config.DeploymentProperties;
+import org.busystack.dav.http.*;
+import org.busystack.dav.protocol.*;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.core.Authentication;
+import org.springframework.stereotype.Controller;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.w3c.dom.Element;
+
+@Controller
+class AddressBooks {
+  private final DeploymentProperties deployment;
+  private final JdbcTemplate db;
+  private final TransactionTemplate transactions;
+  private static final String ALLOW="OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, REPORT";
+
+  AddressBooks(DeploymentProperties deployment, JdbcTemplate db, TransactionTemplate transactions) {
+    this.deployment=deployment;
+    this.db=db;
+    this.transactions=transactions;
+  }
+
+  record Book(UUID id, String name, String display, long revision) {
+    String token() { return "urn:uuid:"+id+":"+revision; }
+  }
+  record Entry(UUID id, String name, byte[] content, String version, String etag, Instant modified) {}
+  record Reply(int status, byte[] body, String type, String etag) {
+    Reply(int status) { this(status,new byte[0],null,null); }
+    Reply(int status, Element element) { this(status,bytes(element.getOwnerDocument()),"application/xml;charset=UTF-8",null); }
+  }
+
+  @RequestMapping("/.well-known/carddav")
+  void discover(HttpServletResponse response) {
+    response.setStatus(308);
+    response.setHeader("Location",deployment.davRoot());
+  }
+
+  @RequestMapping("/dav/**")
+  void handle(HttpServletRequest request,HttpServletResponse response,Authentication authentication)
+      throws IOException {
+    UUID owner=UUID.fromString(authentication.getName());
+    Reply result;
+    try {
+      var path=parts(request.getRequestURI());
+      byte[] body=request.getInputStream().readNBytes(MAX_REQUEST+1);
+      if (body.length>MAX_REQUEST) throw new DavException(413,null);
+      result=transactions.execute(status -> dispatch(request,owner,path,body));
+    } catch (DavException failure) {
+      if (failure.condition()==null) result=new Reply(failure.status());
+      else {
+        var error=add(document(),d("error"));
+        var element=add(error,failure.condition());
+        if (failure.failingHref()!=null) text(element,d("href"),failure.failingHref());
+        result=new Reply(failure.status(),error);
+      }
+    }
+    response.setStatus(result.status());
+    if (request.getMethod().equals("OPTIONS") || result.status()==405) response.setHeader("Allow",ALLOW);
+    if (result.type()!=null) response.setContentType(result.type());
+    if (result.etag()!=null) response.setHeader("ETag",result.etag());
+    if (result.status()!=204 && result.status()!=304) {
+      response.setContentLengthLong(result.body().length);
+      if (!request.getMethod().equals("HEAD")) response.getOutputStream().write(result.body());
+    }
+  }
+
+  private List<String> parts(String href) {
+    String path=DavUris.rawPath(href,deployment.publicBaseUrl());
+    String prefix=URI.create(deployment.davRoot()).getRawPath();
+    if (path.equals(prefix.substring(0,prefix.length()-1)) || path.equals(prefix)) return List.of();
+    if (!path.startsWith(prefix) || path.length()>4096) throw new DavException(403,null);
+    String rest=path.substring(prefix.length());
+    if (rest.endsWith("/")) rest=rest.substring(0,rest.length()-1);
+    var parts=Arrays.stream(rest.split("/",-1)).map(DavUris::decode).toList();
+    if (parts.stream().anyMatch(p -> p.isBlank() || p.getBytes(StandardCharsets.UTF_8).length>255))
+      throw new DavException(400,null);
+    return parts;
+  }
+
+  private String home(UUID owner) {return deployment.davRoot()+"addressbooks/"+owner+"/";}
+  private String principal(UUID owner) {return deployment.davRoot()+"principals/"+owner+"/";}
+  private String url(UUID owner,Book book) {return home(owner)+DavUris.encode(book.name())+"/";}
+
+  private Book book(ResultSet rs,int row) throws SQLException {
+    return new Book(rs.getObject("id",UUID.class),rs.getString("name"),rs.getString("display_name"),rs.getLong("revision"));
+  }
+  private Entry entry(ResultSet rs,int row) throws SQLException {
+    return new Entry(rs.getObject("id",UUID.class),rs.getString("name"),rs.getBytes("content"),
+        rs.getString("version"),rs.getString("etag"),rs.getTimestamp("modified_at").toInstant());
+  }
+  private Entry find(UUID book,String name) {
+    var result=db.query("SELECT * FROM public.address_objects WHERE book_id=? AND name=?",this::entry,book,name);
+    return result.isEmpty()?null:result.getFirst();
+  }
+
+  private Reply dispatch(HttpServletRequest r,UUID owner,List<String> path,byte[] body) {
+    String method=r.getMethod();
+    if (method.equals("OPTIONS")) return new Reply(200);
+    if (path.isEmpty() || path.equals(List.of("principals",owner.toString()))
+        || path.equals(List.of("addressbooks",owner.toString()))) {
+      if (!method.equals("PROPFIND")) throw new DavException(405,null);
+      return properties(r,body,owner,path,null,null);
+    }
+    if (path.size()<3 || !path.subList(0,2).equals(List.of("addressbooks",owner.toString())))
+      throw new DavException(404,null);
+    if (path.size()>4 || path.size()==4 && method.equals("MKCOL"))
+      throw new DavException(403,card("addressbook-collection-location-ok"));
+    String name=path.get(2);
+    var rows=db.query("SELECT * FROM public.address_books WHERE owner_id=? AND name=? FOR UPDATE",
+        this::book,owner,name);
+    if (method.equals("MKCOL")) {
+      if (!rows.isEmpty()) throw new DavException(405,d("resource-must-be-null"));
+      HttpConditions.write(r).check(null);
+      Element root=parse(body);
+      if (!is(root,DAV,"mkcol")) throw new DavException(400,null);
+      var prop=required(required(root,DAV,"set"),DAV,"prop");
+      var type=required(prop,DAV,"resourcetype");
+      if (child(type,DAV,"collection")==null || child(type,NS,"addressbook")==null)
+        throw new DavException(403,d("valid-resourcetype"));
+      for(var item:children(prop))
+        if (!is(item,DAV,"displayname") && !is(item,DAV,"resourcetype"))
+          throw new DavException(403,d("cannot-modify-protected-property"));
+      Element display=child(prop,DAV,"displayname");
+      if(db.update("INSERT INTO public.address_books(owner_id,name,display_name) VALUES (?,?,?) ON CONFLICT DO NOTHING",
+          owner,name,display==null?name:scalarText(display))!=1) throw new DavException(405,d("resource-must-be-null"));
+      return new Reply(201);
+    }
+    if(rows.isEmpty()) throw new DavException(404,null);
+    Book book=rows.getFirst();
+    boolean member=path.size()==4;
+    if(member && r.getRequestURI().endsWith("/")) throw new DavException(409,null);
+    Entry existing=member?find(book.id(),path.getLast()):null;
+    String condition=r.getHeader("If");
+    if(condition!=null && !DavIf.parse(condition,r.getRequestURI(),this::parts).matchesStates(parts -> {
+      if(parts.equals(path.subList(0,3)))return DavIf.ResourceState.of(null,book.token());
+      if(parts.size()==4 && parts.subList(0,3).equals(path.subList(0,3))) {
+        var other=find(book.id(),parts.getLast());
+        if(other!=null)return DavIf.ResourceState.of(other.etag(),null);
+      }
+      return DavIf.ResourceState.ABSENT;
+    })) throw new DavException(412,null);
+    if(member && existing==null && !method.equals("PUT"))throw new DavException(404,null);
+    if(method.equals("PROPFIND"))return properties(r,body,owner,path,book,existing);
+    if(method.equals("REPORT")){
+      var query=parse(body);
+      if(is(query,DAV,"sync-collection") && r.getHeader("Depth")!=null &&
+          (!r.getHeader("Depth").equals("0")||Collections.list(r.getHeaders("Depth")).size()!=1))
+        throw new DavException(400,null);
+      return report(owner,book,existing,query);
+    }
+    if(method.equals("DELETE")||method.equals("PUT"))
+      HttpConditions.write(r).check(existing==null?null:existing.etag(),!member||existing!=null,
+          existing==null?null:existing.modified());
+    if(method.equals("DELETE")){
+      if(member){
+        db.update("DELETE FROM public.address_objects WHERE id=?",existing.id());
+        change(book,existing.name(),null,null,null);
+      } else db.update("DELETE FROM public.address_books WHERE id=?",book.id());
+      return new Reply(204);
+    }
+    if(!member)throw new DavException(405,null);
+    if(method.equals("PUT")) {
+      if(r.getContentType()!=null&&!r.getContentType().split(";",2)[0].trim().equalsIgnoreCase("text/vcard"))
+        throw new DavException(403,card("supported-address-data"));
+      return put(book,path.getLast(),existing,body);
+    }
+    if(method.equals("GET")||method.equals("HEAD")){
+      if(HttpConditions.notModified(r,existing.etag(),HttpDateValues.seconds(existing.modified())))
+        return new Reply(304,new byte[0],null,existing.etag());
+      return new Reply(200,existing.content(),"text/vcard;charset=UTF-8;version="+existing.version(),existing.etag());
+    }
+    throw new DavException(405,null);
+  }
+
+  private Reply put(Book book,String name,Entry existing,byte[] bytes){
+    var card=Contact.parse(bytes);
+    var collisions=db.queryForList("SELECT name FROM public.address_objects WHERE book_id=? AND ((uid=? AND name<>?) OR (name=? AND uid<>?))",
+        String.class,book.id(),card.uid(),name,name,card.uid());
+    if (!collisions.isEmpty()) throw new DavException(403,card("no-uid-conflict"));
+    UUID id=existing==null?UUID.randomUUID():existing.id();
+    String tag="\""+UUID.randomUUID()+"\"";
+    if (existing==null) db.update("INSERT INTO public.address_objects(id,book_id,name,uid,content,version,etag) VALUES (?,?,?,?,?,?,?)",
+        id,book.id(),name,card.uid(),bytes,card.version(),tag);
+    else db.update("UPDATE public.address_objects SET content=?,version=?,etag=?,modified_at=clock_timestamp() WHERE id=?",
+        bytes,card.version(),tag,id);
+    db.update("DELETE FROM public.contact_values WHERE card_id=?",id);
+    List<Object[]> indexed=new ArrayList<>();
+    for (var field:card.fields()) indexed.add(new Object[]{id,indexed.size(),field.name(),field.value()});
+    db.batchUpdate("INSERT INTO public.contact_values(card_id,ordinal,property,value) VALUES (?,?,?,?)",indexed);
+    change(book,name,bytes,card.version(),tag);
+    return new Reply(existing==null?201:204,new byte[0],null,tag);
+  }
+
+  private void change(Book book,String name,byte[] body,String version,String etag){
+    Long revision=db.queryForObject("UPDATE public.address_books SET revision=revision+1 WHERE id=? RETURNING revision",Long.class,book.id());
+    db.update("INSERT INTO public.contact_changes(book_id,revision,name,content,version,etag) VALUES (?,?,?,?,?,?)",
+        book.id(),revision,name,body,version,etag);
+  }
+
+  private Reply properties(HttpServletRequest req,byte[] body,UUID owner,List<String> path,Book book,Entry entry){
+    String depth=req.getHeader("Depth");
+    if(!List.of("0","1").contains(depth==null?"":depth)) throw new DavException(403,d("propfind-finite-depth"));
+    Element request=body.length==0?null:parse(body);
+    if(request!=null && !is(request,DAV,"propfind"))throw new DavException(400,null);
+    var root=add(document(),d("multistatus"));
+    String href=path.isEmpty()?deployment.davRoot():book!=null?url(owner,book)+(entry==null?"":DavUris.encode(entry.name())):
+        path.getFirst().equals("principals")?principal(owner):home(owner);
+    describe(root,owner,href,request,book,entry,false);
+    if(depth.equals("1")&&entry==null) {
+      if(book!=null) {
+        db.query("SELECT * FROM public.address_objects WHERE book_id=? ORDER BY name",ps->{
+          ps.setObject(1,book.id());ps.setFetchSize(8);
+        },(org.springframework.jdbc.core.RowCallbackHandler) rs->{
+          var item=entry(rs,0);
+          describe(root,owner,href+DavUris.encode(item.name()),request,book,item,false);
+        });
+      } else if(href.equals(home(owner))) {
+        for(var child:db.query("SELECT * FROM public.address_books WHERE owner_id=? ORDER BY name",this::book,owner))
+          describe(root,owner,url(owner,child),request,child,null,false);
+      }
+    }
+    return new Reply(207,root);
+  }
+
+  private void describe(Element root,UUID owner,String href,Element request,Book book,Entry item,boolean report){
+    var response=add(root,d("response"));
+    text(response,d("href"),href);
+    boolean principal=href.equals(principal(owner));
+    Set<QName> supported=new LinkedHashSet<>(List.of(d("resourcetype"),d("displayname"),d("current-user-principal"),d("owner")));
+    if(principal)supported.addAll(List.of(d("principal-URL"),card("addressbook-home-set")));
+    if(book!=null)supported.add(d("supported-report-set"));
+    if(item!=null) {
+      supported.addAll(List.of(d("getetag"),d("getcontenttype"),d("getcontentlength"),d("getlastmodified")));
+      if(report)supported.add(card("address-data"));
+    } else if(book!=null) supported.addAll(List.of(card("supported-address-data"),card("max-resource-size"),
+        card("supported-collation-set"),d("sync-token")));
+    var explicit=request==null?null:child(request,DAV,"prop");
+    boolean names=request!=null&&child(request,DAV,"propname")!=null;
+    Set<QName> requested=new LinkedHashSet<>();
+    if(explicit!=null)for(var prop:children(explicit))requested.add(name(prop));
+    else if(names)requested.addAll(supported);
+    else {
+      for(var key:supported)
+        if(DAV.equals(key.getNamespaceURI())&&!List.of("owner","current-user-principal","sync-token","supported-report-set").contains(key.getLocalPart()))requested.add(key);
+      var include=request==null?null:child(request,DAV,"include");
+      if(include!=null)for(var prop:children(include))requested.add(name(prop));
+    }
+    for(boolean found:new boolean[]{true,false}){
+      var keys=requested.stream().filter(k->supported.contains(k)==found).toList();
+      if(keys.isEmpty()&&(!requested.isEmpty()||!found))continue;
+      var stat=add(response,d("propstat"));var props=add(stat,d("prop"));
+      for(var key:keys){
+        if(!found||names){add(props,key);continue;}
+        switch(key.getLocalPart()){
+          case "resourcetype" -> {
+            var type=add(props,key);
+            if(principal)add(type,d("principal"));
+            else if(item==null){add(type,d("collection"));if(book!=null)add(type,card("addressbook"));}
+          }
+          case "displayname" -> text(props,key,item!=null?item.name():book!=null?book.display():"Contacts");
+          case "current-user-principal","owner","principal-URL" -> text(add(props,key),d("href"),principal(owner));
+          case "addressbook-home-set" -> text(add(props,key),d("href"),home(owner));
+          case "sync-token" -> text(props,key,book.token());
+          case "max-resource-size" -> text(props,key,"1048576");
+          case "supported-report-set" -> {
+            var reports=add(props,key);
+            for(var reportName:List.of(card("addressbook-multiget"),card("addressbook-query"),d("sync-collection"))){
+              if(item==null||!reportName.equals(d("sync-collection")))
+                add(add(add(reports,d("supported-report")),d("report")),reportName);
+            }
+          }
+          case "supported-address-data" -> {
+            var types=add(props,key);
+            for(String version:List.of("3.0","4.0")){
+              var type=add(types,card("address-data-type"));
+              type.setAttribute("content-type","text/vcard");type.setAttribute("version",version);
+            }
+          }
+          case "supported-collation-set" -> {
+            var values=add(props,key);
+            for(String value:List.of("i;ascii-casemap","i;unicode-casemap"))
+              text(values,card("supported-collation"),value);
+          }
+          case "getetag" -> text(props,key,item.etag());
+          case "getlastmodified" -> text(props,key,HttpDateValues.format(item.modified()));
+          case "getcontenttype" -> text(props,key,"text/vcard;version="+item.version());
+          case "getcontentlength" -> text(props,key,Long.toString(item.content().length));
+          case "address-data" -> {
+            var selection=required(explicit,NS,"address-data");
+            var data=text(props,key,ContactQuery.render(selection,item.content(),item.version()));
+            data.setAttribute("content-type","text/vcard");
+            data.setAttribute("version",ContactQuery.version(selection));
+          }
+          default -> throw new IllegalStateException();
+        }
+      }
+      text(stat,d("status"),found?"HTTP/1.1 200 OK":"HTTP/1.1 404 Not Found");
+    }
+  }
+
+  private static void missing(Element root,String url){
+    var response=add(root,d("response"));text(response,d("href"),url);
+    text(response,d("status"),"HTTP/1.1 404 Not Found");
+  }
+
+  private Reply report(UUID owner,Book book,Entry member,Element request){
+    var root=add(document(),d("multistatus"));
+    var base=url(owner,book);
+    if(is(request,NS,"addressbook-multiget")){
+      var links=children(request,DAV,"href");
+      if(links.isEmpty())throw new DavException(400,null);
+      for(var link:links){
+        String href=scalarText(link);
+        var target=parts(href);
+        if(target.size()!=4||!target.subList(0,3).equals(parts(base))||
+            member!=null&&!member.name().equals(target.getLast())) {missing(root,href);continue;}
+        var item=find(book.id(),target.getLast());
+        if(item==null)missing(root,href);
+        else describe(root,owner,base+DavUris.encode(item.name()),request,book,item,true);
+      }
+    } else if(is(request,NS,"addressbook-query")) {
+      var filter=required(request,NS,"filter");
+      var limit=child(request,NS,"limit");
+      int maximum=limit==null?1000:ContactQuery.limit(required(limit,NS,"nresults"));
+      var count=new int[]{0};
+      db.query("SELECT * FROM public.address_objects WHERE book_id=? ORDER BY name",ps->{
+        ps.setObject(1,book.id());ps.setFetchSize(8);
+      },(org.springframework.jdbc.core.RowCallbackHandler)rs->{
+        var item=entry(rs,0);
+        if(member!=null&&!member.id().equals(item.id()))return;
+        if(!ContactQuery.matches(filter,Contact.parse(item.content())))return;
+        if(++count[0]<=maximum)describe(root,owner,base+DavUris.encode(item.name()),request,book,item,true);
+      });
+      if(count[0]>maximum){
+        var truncated=add(root,d("response"));
+        text(truncated,d("href"),base);text(truncated,d("status"),"HTTP/1.1 507 Insufficient Storage");
+        add(add(truncated,d("error")),d("number-of-matches-within-limits"));
+      }
+    } else if(is(request,DAV,"sync-collection") && member==null){
+      if(!scalarText(required(request,DAV,"sync-level")).equals("1"))throw new DavException(403,d("sync-traversal-supported"));
+      String token=scalarText(required(request,DAV,"sync-token"));
+      long after=0;
+      if(!token.isEmpty()){
+        try{
+          String prefix="urn:uuid:"+book.id()+":";
+          if(!token.startsWith(prefix))throw new NumberFormatException();
+          after=Long.parseLong(token.substring(prefix.length()));
+          if(after<0||after>book.revision())throw new NumberFormatException();
+        }catch(NumberFormatException invalid){throw new DavException(403,d("valid-sync-token"));}
+      }
+      var changed=db.queryForList("SELECT DISTINCT name FROM public.contact_changes WHERE book_id=? AND revision>? ORDER BY name LIMIT 1001",
+          String.class,book.id(),after);
+      if(changed.size()>1000)throw new DavException(507,d("number-of-matches-within-limits"));
+      for(var name:changed){
+        var item=find(book.id(),name);
+        if(item==null){if(!token.isEmpty())missing(root,base+DavUris.encode(name));}
+        else describe(root,owner,base+DavUris.encode(name),request,book,item,false);
+      }
+      text(root,d("sync-token"),book.token());
+    } else throw new DavException(403,d("supported-report"));
+    return new Reply(207,root);
+  }
+}

@@ -1,0 +1,84 @@
+package org.busystack.carddav;
+
+import ezvcard.Ezvcard;
+import ezvcard.VCardVersion;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import javax.xml.namespace.QName;
+import org.busystack.dav.protocol.DavException;
+
+record Contact(String uid, String version, List<Field> fields) {
+  static final String NS = "urn:ietf:params:xml:ns:carddav";
+  record Field(String name, String raw, String value) {}
+
+  static QName card(String local) { return new QName(NS, local); }
+  static DavException invalid() { return new DavException(403, card("valid-address-data")); }
+
+  static Contact parse(byte[] content) {
+    if (content.length > 1048576) throw new DavException(403, card("max-resource-size"));
+    try {
+      var text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(content)).toString();
+      if (text.indexOf('\0') >= 0) throw invalid();
+      String[] lines = text.replaceAll("\\r?\\n[ \\t]", "").split("\\r?\\n", -1);
+      int end = lines.length - 1;
+      if (lines[end].isEmpty()) end--;
+      if (end < 4 || !lines[0].equalsIgnoreCase("BEGIN:VCARD")
+          || !lines[end].equalsIgnoreCase("END:VCARD")) throw invalid();
+      var fields = new ArrayList<Field>();
+      for (int i=1; i<end; i++) {
+        String line = lines[i];
+        int colon = delimiter(line, ':');
+        if (colon < 1) throw invalid();
+        String raw = line.substring(0,colon);
+        String key = raw.split(";",2)[0];
+        String name = key.substring(key.lastIndexOf('.')+1).toUpperCase(Locale.ROOT);
+        if (name.equals("BEGIN") || name.equals("END") || !name.matches("[A-Z0-9-]+")) throw invalid();
+        fields.add(new Field(name, raw, line.substring(colon+1)));
+        if (fields.size()>4096) throw new DavException(403, card("max-resource-size"));
+      }
+      var versions = fields.stream().filter(f -> f.name().equals("VERSION")).toList();
+      if (versions.size()!=1 || fields.stream().filter(f -> f.name().equals("UID")).count()!=1)
+        throw invalid();
+      String version = versions.getFirst().value();
+      if (!List.of("3.0","4.0").contains(version))
+        throw new DavException(403, card("supported-address-data"));
+      var parsed = Ezvcard.parse(text).all();
+      if (parsed.size()!=1) throw invalid();
+      var model = parsed.getFirst();
+      if (model.getVersion() != (version.equals("4.0") ? VCardVersion.V4_0 : VCardVersion.V3_0)
+          || model.getFormattedName()==null || model.getUid()==null
+          || version.equals("3.0") && model.getStructuredName()==null) throw invalid();
+      var uid=model.getUid().getValue();
+      if (uid==null || uid.isBlank() || uid.getBytes(StandardCharsets.UTF_8).length>1024) throw invalid();
+      return new Contact(uid,version,List.copyOf(fields));
+    } catch (CharacterCodingException | IllegalArgumentException ex) {
+      throw invalid();
+    }
+  }
+
+  static int delimiter(String s, char delimiter) {
+    boolean quoted=false;
+    for (int i=0;i<s.length();i++) {
+      if (s.charAt(i)=='"') quoted=!quoted;
+      if (!quoted && s.charAt(i)==delimiter) return i;
+    }
+    return -1;
+  }
+
+  // RFC 5051 §2 applies simple titlecase then compatibility decomposition per codepoint.
+  static String collate(String input, String collation) {
+    var result = new StringBuilder();
+    if ("i;ascii-casemap".equalsIgnoreCase(collation)) {
+      input.codePoints().forEach(cp -> result.appendCodePoint(cp>='a' && cp<='z'?cp-32:cp));
+    } else if (collation.isEmpty() || "i;unicode-casemap".equalsIgnoreCase(collation)) {
+      input.codePoints().forEach(cp -> result.append(Normalizer.normalize(
+          Character.toString(Character.toTitleCase(cp)), Normalizer.Form.NFKD)));
+    } else throw new DavException(403,card("supported-collation"));
+    return result.toString();
+  }
+}

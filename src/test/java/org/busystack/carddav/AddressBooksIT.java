@@ -1,0 +1,134 @@
+package org.busystack.carddav;
+
+import static org.assertj.core.api.Assertions.*;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import org.busystack.dav.account.AccountService;
+import org.busystack.dav.http.HttpDateValues;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.web.server.LocalServerPort;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+import org.w3c.dom.Element;
+
+@SpringBootTest(
+    webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
+    properties = {
+      "busystack.public-base-url=https://calendar.example/team",
+      "busystack.issuer=https://calendar.example/team"
+    })
+@org.springframework.test.annotation.DirtiesContext(
+    classMode = org.springframework.test.annotation.DirtiesContext.ClassMode.AFTER_CLASS)
+@Testcontainers
+class AddressBooksIT {
+  @Container
+  static final PostgreSQLContainer POSTGRES =
+      org.busystack.dav.testing.LoopbackContainers.postgres();
+
+  @DynamicPropertySource
+  static void database(DynamicPropertyRegistry registry) {
+    registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
+    registry.add("spring.datasource.username", POSTGRES::getUsername);
+    registry.add("spring.datasource.password", POSTGRES::getPassword);
+    registry.add("server.ssl.enabled", () -> true);
+    registry.add(
+        "server.ssl.key-store", () -> org.busystack.dav.testing.TestTls.instance().keyStore());
+    registry.add(
+        "server.ssl.key-store-password",
+        () -> org.busystack.dav.testing.TestTls.instance().password());
+  }
+
+  @LocalServerPort int port;
+  @Autowired AccountService accounts;
+  @Autowired JdbcTemplate jdbc;
+  @Autowired org.springframework.transaction.PlatformTransactionManager transactions;
+  UUID alice, bob;
+  String aliceAuth, bobAuth, home;
+  final HttpClient http =
+      HttpClient.newBuilder()
+          .sslContext(org.busystack.dav.testing.TestTls.instance().context())
+          .followRedirects(HttpClient.Redirect.NEVER)
+          .build();
+
+  @BeforeEach
+  void prepare() {
+
+    alice = accounts.provision("alice", "Alice & Calendar", "a secure Alice password", false);
+    bob = accounts.provision("bob", "Bob Tasks", "a secure Bob password", false);
+    aliceAuth =
+        basic(
+            "alice",
+            accounts.issueDavCredential(alice, "client", Instant.now().plusSeconds(3600)).secret());
+    bobAuth =
+        basic(
+            "bob",
+            accounts.issueDavCredential(bob, "client", Instant.now().plusSeconds(3600)).secret());
+    home = "/addressbooks/" + alice + "/";
+  }
+
+  private String basic(String user, String secret) {
+    return "Basic "
+        + Base64.getEncoder()
+            .encodeToString((user + ":" + secret).getBytes(StandardCharsets.UTF_8));
+  }
+
+  private HttpRequest.Builder request(String path, String auth) {
+    return HttpRequest.newBuilder(URI.create("https://127.0.0.1:" + port + "/team/dav" + path))
+        .header("Authorization", auth);
+  }
+
+  private HttpResponse<String> sendAs(
+      String method, String path, String body, String auth, String... headers) throws Exception {
+    var builder =
+        request(path, auth)
+            .method(method, HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
+    if (headers.length > 0) builder.headers(headers);
+    return http.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+  }
+  @Test
+  void isolatedBooksPreserveOriginalVcardsAndRejectUidConflicts() throws Exception {
+    String book=home+"people/";
+    String member=book+"a.vcf";
+    String namespaces=" xmlns:D='DAV:' xmlns:C='urn:ietf:params:xml:ns:carddav'>";
+    String create="<D:mkcol"+namespaces+"<D:set><D:prop><D:resourcetype><D:collection/><C:addressbook/>"
+        +"</D:resourcetype></D:prop></D:set></D:mkcol>";
+    assertThat(sendAs("MKCOL",book,create,aliceAuth).statusCode()).isEqualTo(201);
+    var original="BEGIN:VCARD\r\nVERSION:4.0\r\nUID:urn:uuid:"+UUID.randomUUID()+
+        "\r\nFN:Åsa 雪\r\nitem1.EMAIL;TYPE=work:asa@example.org\r\nX-KEPT:one\r\n two\r\nEND:VCARD\r\n";
+    var made=sendAs("PUT",member,original,aliceAuth,"If-None-Match","*","Content-Type","text/vcard");
+    assertThat(made.statusCode()).isEqualTo(201);
+    var tag=made.headers().firstValue("ETag").orElseThrow();
+    assertThat(sendAs("GET",member,"",aliceAuth).body()).isEqualTo(original);
+    assertThat(sendAs("GET",member,"",bobAuth).statusCode()).isEqualTo(404);
+    assertThat(sendAs("PUT",book+"b.vcf",original,aliceAuth).body()).contains("no-uid-conflict");
+    assertThat(sendAs("PUT",member,original.replace("urn:uuid:","urn:other:"),aliceAuth,"If-Match",tag).statusCode()).isEqualTo(403);
+    assertThat(sendAs("PUT",member,original,aliceAuth,"If-Match","\"stale\"").statusCode()).isEqualTo(412);
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM public.contact_changes",Integer.class)).isOne();
+    String query="<C:addressbook-query"+namespaces+"<D:prop><D:getetag/><C:address-data version='4.0'/></D:prop>"
+        +"<C:filter><C:prop-filter name='FN'><C:text-match>a\u030asa</C:text-match></C:prop-filter></C:filter></C:addressbook-query>";
+    var report=sendAs("REPORT",book,query,aliceAuth,"Depth","1");
+    assertThat(report.statusCode()).isEqualTo(207);
+    assertThat(report.body()).contains("a.vcf","Åsa","X-KEPT");
+    assertThat(sendAs("DELETE",member,"",aliceAuth,"If-Match",tag).statusCode()).isEqualTo(204);
+    assertThat(sendAs("GET",member,"",aliceAuth).statusCode()).isEqualTo(404);
+    String other=original.replace("VERSION:4.0","VERSION:3.0\r\nN:Surname;Name;;;");
+    assertThat(sendAs("PUT",member,other,aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("GET",member,"",aliceAuth).body()).isEqualTo(other);
+  }
+}
