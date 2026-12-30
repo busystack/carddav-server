@@ -31,9 +31,9 @@ DECLARE
   affected integer;
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM dav_common_migrations.flyway_schema_history WHERE version='1' AND success)
-     OR NOT EXISTS (SELECT 1 FROM carddav_migrations.flyway_schema_history WHERE version='1' AND success)
+     OR NOT EXISTS (SELECT 1 FROM carddav_migrations.flyway_schema_history WHERE version='2' AND success)
      OR EXISTS (SELECT 1 FROM dav_common_migrations.flyway_schema_history WHERE NOT success OR version <> '1')
-     OR EXISTS (SELECT 1 FROM carddav_migrations.flyway_schema_history WHERE NOT success OR version <> '1') THEN
+     OR EXISTS (SELECT 1 FROM carddav_migrations.flyway_schema_history WHERE NOT success OR version NOT IN ('1','2')) THEN
     RAISE EXCEPTION 'Unsupported migration history. Keep the application stopped.';
   END IF;
   IF to_regclass('public.installation_state') IS NOT NULL THEN
@@ -41,6 +41,7 @@ BEGIN
       initialized=initialized OR EXISTS(SELECT 1 FROM accounts),
       welcome_completed_at=CASE WHEN initialized THEN now() ELSE welcome_completed_at END;
   END IF;
+  DELETE FROM public.contact_pages;
   UPDATE system_state SET recovery_epoch = gen_random_uuid();
   GET DIAGNOSTICS affected = ROW_COUNT;
   IF affected <> 1 THEN

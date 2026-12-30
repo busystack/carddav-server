@@ -31,7 +31,8 @@ import org.w3c.dom.Element;
     webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
     properties = {
       "busystack.public-base-url=https://calendar.example/team",
-      "busystack.issuer=https://calendar.example/team"
+      "busystack.issuer=https://calendar.example/team",
+      "busystack.dav.digest-enabled=true"
     })
 @org.springframework.test.annotation.DirtiesContext(
     classMode = org.springframework.test.annotation.DirtiesContext.ClassMode.AFTER_CLASS)
@@ -69,15 +70,16 @@ class AddressBooksIT {
   @BeforeEach
   void prepare() {
 
-    alice = accounts.provision("alice", "Alice & Calendar", "a secure Alice password", false);
-    bob = accounts.provision("bob", "Bob Tasks", "a secure Bob password", false);
+    String suffix=UUID.randomUUID().toString().substring(0,8);
+    alice = accounts.provision("alice"+suffix, "Alice & Calendar", "a secure Alice password", false);
+    bob = accounts.provision("bob"+suffix, "Bob Tasks", "a secure Bob password", false);
     aliceAuth =
         basic(
-            "alice",
+            "alice"+suffix,
             accounts.issueDavCredential(alice, "client", Instant.now().plusSeconds(3600)).secret());
     bobAuth =
         basic(
-            "bob",
+            "bob"+suffix,
             accounts.issueDavCredential(bob, "client", Instant.now().plusSeconds(3600)).secret());
     home = "/addressbooks/" + alice + "/";
   }
@@ -119,7 +121,7 @@ class AddressBooksIT {
     assertThat(sendAs("PUT",book+"b.vcf",original,aliceAuth).body()).contains("no-uid-conflict");
     assertThat(sendAs("PUT",member,original.replace("urn:uuid:","urn:other:"),aliceAuth,"If-Match",tag).statusCode()).isEqualTo(403);
     assertThat(sendAs("PUT",member,original,aliceAuth,"If-Match","\"stale\"").statusCode()).isEqualTo(412);
-    assertThat(jdbc.queryForObject("SELECT count(*) FROM public.contact_changes",Integer.class)).isOne();
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM public.contact_changes c JOIN public.address_books b ON c.book_id=b.id WHERE b.owner_id=?",Integer.class,alice)).isOne();
     String query="<C:addressbook-query"+namespaces+"<D:prop><D:getetag/><C:address-data version='4.0'/></D:prop>"
         +"<C:filter><C:prop-filter name='FN'><C:text-match>a\u030asa</C:text-match></C:prop-filter></C:filter></C:addressbook-query>";
     var report=sendAs("REPORT",book,query,aliceAuth,"Depth","1");
@@ -130,5 +132,73 @@ class AddressBooksIT {
     String other=original.replace("VERSION:4.0","VERSION:3.0\r\nN:Surname;Name;;;");
     assertThat(sendAs("PUT",member,other,aliceAuth).statusCode()).isEqualTo(201);
     assertThat(sendAs("GET",member,"",aliceAuth).body()).isEqualTo(other);
+  }
+  private String contact(String id){
+    return "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:urn:uuid:"+id+"\r\nFN:Test\r\nEND:VCARD\r\n";
+  }
+
+  private void createBook(String book) throws Exception {
+    var create="<D:mkcol xmlns:D='DAV:' xmlns:C='urn:ietf:params:xml:ns:carddav'>"
+        +"<D:set><D:prop><D:resourcetype><D:collection/><C:addressbook/>"
+        +"</D:resourcetype></D:prop></D:set></D:mkcol>";
+    assertThat(sendAs("MKCOL",book,create,aliceAuth).statusCode()).isEqualTo(201);
+  }
+
+  @Test
+  void transfersDoNotLoseTheSourceOrOverwriteADifferentUid() throws Exception {
+    String a=home+"a/",b=home+"b/";
+    createBook(a);createBook(b);
+    String base="https://calendar.example/team/dav";
+    String card=contact(UUID.randomUUID().toString());
+    String different=contact(UUID.randomUUID().toString());
+    assertThat(sendAs("PUT",a+"a.vcf",card,aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("PUT",b+"b.vcf",different,aliceAuth).statusCode()).isEqualTo(201);
+    var rejected=sendAs("MOVE",a+"a.vcf","",aliceAuth,"Destination",base+b+"b.vcf");
+    assertThat(rejected.statusCode()).isEqualTo(403);
+    assertThat(rejected.body()).contains("no-uid-conflict",base+b+"b.vcf");
+    assertThat(sendAs("GET",a+"a.vcf","",aliceAuth).body()).isEqualTo(card);
+    assertThat(sendAs("GET",b+"b.vcf","",aliceAuth).body()).isEqualTo(different);
+    assertThat(sendAs("COPY",a+"a.vcf","",aliceAuth,"Destination",base+a+"copy.vcf")
+        .body()).contains("no-uid-conflict",base+a+"a.vcf");
+    assertThat(sendAs("COPY",a+"a.vcf","",aliceAuth,"Destination",base+b+"copy.vcf")
+        .statusCode()).isEqualTo(201);
+    assertThat(sendAs("MOVE",a+"a.vcf","",aliceAuth,"Destination",base+b+"copy.vcf","Overwrite","F")
+        .statusCode()).isEqualTo(412);
+    assertThat(sendAs("MOVE",a+"a.vcf","",aliceAuth,"Destination",base+a+"renamed.vcf")
+        .statusCode()).isEqualTo(201);
+    assertThat(sendAs("GET",a+"a.vcf","",aliceAuth).statusCode()).isEqualTo(404);
+    assertThat(sendAs("GET",a+"renamed.vcf","",aliceAuth).body()).isEqualTo(card);
+  }
+
+  private String page(String book,String token) throws Exception {
+    var body="<sync-collection xmlns='DAV:'><sync-token>"+token+"</sync-token>"
+        +"<sync-level>1</sync-level><limit><nresults>1</nresults></limit>"
+        +"<prop><getetag/></prop></sync-collection>";
+    var result=sendAs("REPORT",book,body,aliceAuth,"Depth","0");
+    assertThat(result.statusCode()).isEqualTo(207);
+    return result.body();
+  }
+
+  private String token(String body) {
+    var xml=org.busystack.dav.protocol.DavXml.parse(body.getBytes(StandardCharsets.UTF_8));
+    return org.busystack.dav.protocol.DavXml.required(xml,"DAV:","sync-token").getTextContent();
+  }
+
+  @Test
+  void retryAfterConcurrentDeletionUsesTheOriginalSnapshot() throws Exception {
+    var book=home+"paged/";
+    createBook(book);
+    for(String name:List.of("a","b","c"))
+      assertThat(sendAs("PUT",book+name+".vcf",contact(UUID.randomUUID().toString()),aliceAuth)
+          .statusCode()).isEqualTo(201);
+    var first=page(book,"");
+    assertThat(first).contains("a.vcf","507 Insufficient Storage","number-of-matches-within-limits").doesNotContain("b.vcf");
+    assertThat(sendAs("DELETE",book+"b.vcf","",aliceAuth).statusCode()).isEqualTo(204);
+    var second=page(book,token(first));
+    assertThat(second).contains("b.vcf","200 OK","507 Insufficient Storage").doesNotContain("404 Not Found");
+    assertThat(page(book,token(first))).isEqualTo(second);
+    var last=page(book,token(second));
+    assertThat(last).contains("c.vcf").doesNotContain("507 Insufficient Storage");
+    assertThat(page(book,token(last))).contains("b.vcf","404 Not Found");
   }
 }

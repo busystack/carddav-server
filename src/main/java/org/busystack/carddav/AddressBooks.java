@@ -29,7 +29,7 @@ class AddressBooks {
   private final DeploymentProperties deployment;
   private final JdbcTemplate db;
   private final TransactionTemplate transactions;
-  private static final String ALLOW="OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, REPORT";
+  private static final String ALLOW="OPTIONS, GET, HEAD, PUT, DELETE, COPY, MOVE, PROPFIND, MKCOL, REPORT";
 
   AddressBooks(DeploymentProperties deployment, JdbcTemplate db, TransactionTemplate transactions) {
     this.deployment=deployment;
@@ -38,7 +38,7 @@ class AddressBooks {
   }
 
   record Book(UUID id, String name, String display, long revision) {
-    String token() { return "urn:uuid:"+id+":"+revision; }
+    String token() { return "urn:busystack:carddav:"+id+":"+revision; }
   }
   record Entry(UUID id, String name, byte[] content, String version, String etag, Instant modified) {}
   record Reply(int status, byte[] body, String type, String etag) {
@@ -123,8 +123,12 @@ class AddressBooks {
     if (path.size()>4 || path.size()==4 && method.equals("MKCOL"))
       throw new DavException(403,card("addressbook-collection-location-ok"));
     String name=path.get(2);
-    var rows=db.query("SELECT * FROM public.address_books WHERE owner_id=? AND name=? FOR UPDATE",
-        this::book,owner,name);
+    boolean transfer=method.equals("COPY")||method.equals("MOVE");
+    var destination=transfer?destination(r,owner,path):path;
+    // Both directions of a cross-book move acquire the same locks in the same order.
+    var locked=db.query("SELECT * FROM public.address_books WHERE owner_id=? AND name IN (?,?) ORDER BY id FOR UPDATE",
+        this::book,owner,name,destination.get(2));
+    var rows=locked.stream().filter(b->b.name().equals(name)).toList();
     if (method.equals("MKCOL")) {
       if (!rows.isEmpty()) throw new DavException(405,d("resource-must-be-null"));
       HttpConditions.write(r).check(null);
@@ -149,10 +153,15 @@ class AddressBooks {
     Entry existing=member?find(book.id(),path.getLast()):null;
     String condition=r.getHeader("If");
     if(condition!=null && !DavIf.parse(condition,r.getRequestURI(),this::parts).matchesStates(parts -> {
-      if(parts.equals(path.subList(0,3)))return DavIf.ResourceState.of(null,book.token());
-      if(parts.size()==4 && parts.subList(0,3).equals(path.subList(0,3))) {
-        var other=find(book.id(),parts.getLast());
-        if(other!=null)return DavIf.ResourceState.of(other.etag(),null);
+      if(parts.size()>=3 && parts.subList(0,2).equals(path.subList(0,2))) {
+        for (var target:locked) {
+          if(!target.name().equals(parts.get(2))) continue;
+          if(parts.size()==3)return DavIf.ResourceState.of(null,target.token());
+          if(parts.size()==4){
+            var other=find(target.id(),parts.getLast());
+            if(other!=null)return DavIf.ResourceState.of(other.etag(),null);
+          }
+        }
       }
       return DavIf.ResourceState.ABSENT;
     })) throw new DavException(412,null);
@@ -165,9 +174,22 @@ class AddressBooks {
         throw new DavException(400,null);
       return report(owner,book,existing,query);
     }
-    if(method.equals("DELETE")||method.equals("PUT"))
+    if(transfer||method.equals("DELETE")||method.equals("PUT"))
       HttpConditions.write(r).check(existing==null?null:existing.etag(),!member||existing!=null,
           existing==null?null:existing.modified());
+    if(transfer){
+      var target=locked.stream().filter(b->b.name().equals(destination.get(2))).findFirst()
+          .orElseThrow(()->new DavException(409,null));
+      var previous=find(target.id(),destination.getLast());
+      if(previous!=null&&"F".equals(r.getHeader("Overwrite")))throw new DavException(412,null);
+      if(method.equals("MOVE")){
+        // Removing the source first permits an in-book rename. A UID rejection rolls
+        // back both this delete and its tombstone with the destination transaction.
+        db.update("DELETE FROM public.address_objects WHERE id=?",existing.id());
+        change(book,existing.name(),null,null,null);
+      }
+      return put(owner,target,destination.getLast(),previous,existing.content());
+    }
     if(method.equals("DELETE")){
       if(member){
         db.update("DELETE FROM public.address_objects WHERE id=?",existing.id());
@@ -179,7 +201,7 @@ class AddressBooks {
     if(method.equals("PUT")) {
       if(r.getContentType()!=null&&!r.getContentType().split(";",2)[0].trim().equalsIgnoreCase("text/vcard"))
         throw new DavException(403,card("supported-address-data"));
-      return put(book,path.getLast(),existing,body);
+      return put(owner,book,path.getLast(),existing,body);
     }
     if(method.equals("GET")||method.equals("HEAD")){
       if(HttpConditions.notModified(r,existing.etag(),HttpDateValues.seconds(existing.modified())))
@@ -189,11 +211,28 @@ class AddressBooks {
     throw new DavException(405,null);
   }
 
-  private Reply put(Book book,String name,Entry existing,byte[] bytes){
+  private List<String> destination(HttpServletRequest r,UUID owner,List<String> source) {
+    if(source.size()!=4)throw new DavException(405,null);
+    if(Collections.list(r.getHeaders("Destination")).size()!=1
+        || Collections.list(r.getHeaders("Overwrite")).size()>1
+        || Collections.list(r.getHeaders("Depth")).size()>1)throw new DavException(400,null);
+    String href=r.getHeader("Destination"), depth=r.getHeader("Depth"), overwrite=r.getHeader("Overwrite");
+    if(overwrite!=null&&!overwrite.equals("T")&&!overwrite.equals("F"))throw new DavException(400,null);
+    if(depth!=null&&!depth.equals("infinity")&&!(depth.equals("0")&&r.getMethod().equals("COPY")))
+      throw new DavException(400,null);
+    var target=parts(href);
+    if(target.equals(source))throw new DavException(403,null);
+    if(target.size()!=4||href.endsWith("/")||!target.subList(0,2).equals(List.of("addressbooks",owner.toString())))
+      throw new DavException(403,card("addressbook-collection-location-ok"));
+    return target;
+  }
+
+  private Reply put(UUID owner,Book book,String name,Entry existing,byte[] bytes){
     var card=Contact.parse(bytes);
     var collisions=db.queryForList("SELECT name FROM public.address_objects WHERE book_id=? AND ((uid=? AND name<>?) OR (name=? AND uid<>?))",
         String.class,book.id(),card.uid(),name,name,card.uid());
-    if (!collisions.isEmpty()) throw new DavException(403,card("no-uid-conflict"));
+    if (!collisions.isEmpty()) throw new DavException(403,card("no-uid-conflict"),
+        url(owner,book)+DavUris.encode(collisions.getFirst()),null);
     UUID id=existing==null?UUID.randomUUID():existing.id();
     String tag="\""+UUID.randomUUID()+"\"";
     if (existing==null) db.update("INSERT INTO public.address_objects(id,book_id,name,uid,content,version,etag) VALUES (?,?,?,?,?,?,?)",
@@ -210,8 +249,10 @@ class AddressBooks {
 
   private void change(Book book,String name,byte[] body,String version,String etag){
     Long revision=db.queryForObject("UPDATE public.address_books SET revision=revision+1 WHERE id=? RETURNING revision",Long.class,book.id());
-    db.update("INSERT INTO public.contact_changes(book_id,revision,name,content,version,etag) VALUES (?,?,?,?,?,?)",
-        book.id(),revision,name,body,version,etag);
+    db.update("""
+        INSERT INTO public.contact_changes(book_id,revision,name,content,version,etag,modified_at)
+        VALUES (?,?,?,?,?,?,(SELECT modified_at FROM public.address_objects WHERE book_id=? AND name=?))
+        """,book.id(),revision,name,body,version,etag,book.id(),name);
   }
 
   private Reply properties(HttpServletRequest req,byte[] body,UUID owner,List<String> path,Book book,Entry entry){
@@ -356,25 +397,66 @@ class AddressBooks {
     } else if(is(request,DAV,"sync-collection") && member==null){
       if(!scalarText(required(request,DAV,"sync-level")).equals("1"))throw new DavException(403,d("sync-traversal-supported"));
       String token=scalarText(required(request,DAV,"sync-token"));
-      long after=0;
-      if(!token.isEmpty()){
-        try{
-          String prefix="urn:uuid:"+book.id()+":";
-          if(!token.startsWith(prefix))throw new NumberFormatException();
-          after=Long.parseLong(token.substring(prefix.length()));
-          if(after<0||after>book.revision())throw new NumberFormatException();
-        }catch(NumberFormatException invalid){throw new DavException(403,d("valid-sync-token"));}
-      }
-      var changed=db.queryForList("SELECT DISTINCT name FROM public.contact_changes WHERE book_id=? AND revision>? ORDER BY name LIMIT 1001",
-          String.class,book.id(),after);
-      if(changed.size()>1000)throw new DavException(507,d("number-of-matches-within-limits"));
-      for(var name:changed){
-        var item=find(book.id(),name);
-        if(item==null){if(!token.isEmpty())missing(root,base+DavUris.encode(name));}
-        else describe(root,owner,base+DavUris.encode(name),request,book,item,false);
-      }
-      text(root,d("sync-token"),book.token());
+      sync(root,request,owner,book,token);
     } else throw new DavException(403,d("supported-report"));
     return new Reply(207,root);
+  }
+  private static final String PAGE="urn:busystack:contacts-page:";
+
+  private SyncWindow window(Book book,String token){
+    if(token.isEmpty())return new SyncWindow(0,book.revision(),true,"");
+    try {
+      if(token.startsWith(PAGE)){
+        var id=UUID.fromString(token.substring(PAGE.length()));
+        if(!token.equals(PAGE+id))throw new IllegalArgumentException();
+        var pages=db.query("""
+            SELECT * FROM public.contact_pages WHERE id=? AND book_id=? AND expires_at>now()
+            """,(rs,n)->new SyncWindow(rs.getLong("from_revision"),rs.getLong("through_revision"),
+                rs.getBoolean("initial"),rs.getString("last_name")),id,book.id());
+        if(pages.size()!=1||pages.getFirst().through()>book.revision())throw new IllegalArgumentException();
+        return pages.getFirst();
+      }
+      String prefix="urn:busystack:carddav:"+book.id()+":";
+      if(!token.startsWith(prefix))throw new IllegalArgumentException();
+      long revision=Long.parseLong(token.substring(prefix.length()));
+      if(!token.equals(prefix+revision))throw new IllegalArgumentException();
+      return new SyncWindow(revision,book.revision(),false,"");
+    } catch(IllegalArgumentException invalid){throw new DavException(403,d("valid-sync-token"));}
+  }
+
+  private void sync(Element root,Element request,UUID owner,Book book,String token) {
+    var window=window(book,token);
+    int limit=SyncWindow.limit(request,500);
+    var base=url(owner,book);
+    // Selection happens entirely within the original high watermark. Current objects
+    // may have been changed or deleted since the preceding REPORT.
+    var names=db.queryForList("""
+        SELECT name FROM (
+          SELECT DISTINCT ON (name) name,etag FROM public.contact_changes
+          WHERE book_id=? AND revision>? AND revision<=? AND name>?
+          ORDER BY name,revision DESC
+        ) AS latest WHERE (NOT ? OR etag IS NOT NULL) ORDER BY name LIMIT ?
+        """,String.class,book.id(),window.after(),window.through(),window.lastKey(),window.initial(),limit+1);
+    for(var name:names.subList(0,Math.min(names.size(),limit))){
+      var item=db.queryForObject("""
+          SELECT book_id AS id,name,content,etag,version,modified_at FROM public.contact_changes
+          WHERE book_id=? AND revision<=? AND name=? ORDER BY revision DESC LIMIT 1
+          """,(rs,n)->rs.getString("etag")==null?null:entry(rs,n),book.id(),window.through(),name);
+      if(item==null)missing(root,base+DavUris.encode(name));
+      else describe(root,owner,base+DavUris.encode(name),request,book,item,false);
+    }
+    String next="urn:busystack:carddav:"+book.id()+":"+window.through();
+    db.update("DELETE FROM public.contact_pages WHERE book_id=? AND expires_at<=now()",book.id());
+    if(names.size()>limit) {
+      var cursor=window.next(names.get(limit-1));
+      UUID id=db.queryForObject("""
+          INSERT INTO public.contact_pages(book_id,from_revision,through_revision,initial,last_name)
+          VALUES (?,?,?,?,?)
+          ON CONFLICT (book_id,from_revision,through_revision,initial,last_name)
+          DO UPDATE SET expires_at=EXCLUDED.expires_at RETURNING id
+          """,UUID.class,book.id(),cursor.after(),cursor.through(),cursor.initial(),cursor.lastKey());
+      next=PAGE+id;
+    }
+    SyncWindow.finish(root,base,next,names.size()>limit);
   }
 }
