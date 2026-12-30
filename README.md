@@ -170,6 +170,48 @@ entries and the protected owner entry. An ACL or relevant group change
 invalidates sync cursors. Restart with an empty token on DAV:valid-sync-token.
 A removed recipient gets 404 even when presenting an earlier cursor.
 
+## HTTPS, application credentials and OAuth
+
+The default loopback listener is for a trusted HTTPS reverse proxy.
+For a TLS connection to Tomcat use the bundled tls.yaml overlay. Use a
+DNS hostname for BUSYSTACK_PUBLIC_BASE_URL. Set the following absolute
+paths in the operator's private environment and use
+`COMPOSE_FILE=compose.yaml:tls.yaml` for all deployment commands.
+
+| Setting | Value |
+| --- | --- |
+| BUSYSTACK_TLS_KEY_STORE | PKCS12 containing the private key and certificate chain for the public hostname |
+| BUSYSTACK_TLS_PASSWORD_FILE | Separate password file without a trailing newline |
+| BUSYSTACK_TLS_CA | PEM trust bundle for the readiness check |
+| BUSYSTACK_DAV_DIGEST_ENABLED | Set to true to offer SHA-256 Digest, disabled by default |
+
+Mount files read-only for UID 10001. Keep keys and secrets outside the
+bundle, with directory traversal limited to operators. The health check
+verifies the hostname and trust chain. Keep a private upstream connection
+and preserve the exact encoded path, prefix and query string through the
+proxy. Never rewrite a Digest request target. Use one Digest instance.
+The verifier is equivalent to a credential for its realm. Protect database
+access and backups accordingly. Basic credentials use the account name and
+a separate application password. Digest uses the generated per-device login
+and secret. Issue them after MFA and revoke them separately on the account
+page. A human login password cannot authenticate DAV.
+
+Register public clients at /admin/oauth-clients using a stable client ID,
+name and exact redirect URIs. Use authorization code with S256 PKCE,
+unpredictable state, scope `dav` and explicit consent at /oauth2/authorize.
+Exchange the code at /oauth2/token with client_id, redirect_uri, code and
+code_verifier. Use the opaque access token as Bearer on this service only.
+It lasts ten minutes and is bound to the configured public URL plus /dav.
+Serialize refresh requests, replacing the stored pair atomically. Each
+rotation invalidates the old access token. A spent refresh token invalidates
+the family. Sign in again after an ambiguous response or after thirty days.
+Use /oauth-grants to revoke access and /admin/audit to review the last 100
+security events after recent MFA. Neither scope nor registration grants
+administrative rights. For an issuer under /team map
+`/.well-known/oauth-authorization-server/team` at the HTTPS proxy to
+`/team/.well-known/oauth-authorization-server`. Use configured values
+for other prefixes. Do not derive the issuer from request headers.
+
 ## Optional upstream identity
 
 The second browser phase starts a disposable Keycloak 26.8.4 realm with a

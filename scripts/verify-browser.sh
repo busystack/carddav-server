@@ -21,7 +21,7 @@ export BUSYSTACK_DATABASE_PASSWORD_FILE="$dir/service" BUSYSTACK_POSTGRES_ADMIN_
 export FIXTURE_PASSWORD
 FIXTURE_PASSWORD=$(openssl rand -hex 24)
 cleanup() {
-  if test -e tls.yaml; then docker compose down -v --remove-orphans; fi
+  if test -e server-password; then docker compose down -v --remove-orphans; fi
   rm -rf -- "$dir"
 }
 trap cleanup EXIT
@@ -39,24 +39,14 @@ openssl pkcs12 -export -in server.crt -inkey server.key -certfile fixture/ca.pem
   -passout env:FIXTURE_PASSWORD -out server.p12
 chmod 0444 service admin server.p12
 chmod 0755 scripts/init-db.sh
-cat > tls.yaml <<'YAML'
-services:
-  application:
-    environment:
-      SERVER_SSL_ENABLED: 'true'
-      SERVER_SSL_KEY_STORE: file:/tls/server.p12
-      SERVER_SSL_KEY_STORE_PASSWORD: ${FIXTURE_PASSWORD:?}
-      BUSYSTACK_DAV_DIGEST_ENABLED: 'true'
-    volumes:
-      - ./server.p12:/tls/server.p12:ro
-    # The HTTP socket probe in compose.yaml is replaced by the verified HTTPS probe below.
-    healthcheck:
-      test: ["NONE"]
-YAML
+export BUSYSTACK_TLS_KEY_STORE="$dir/server.p12" BUSYSTACK_TLS_CA="$dir/fixture/ca.pem"
+export BUSYSTACK_TLS_PASSWORD_FILE="$dir/server-password" BUSYSTACK_DAV_DIGEST_ENABLED=true
+printf '%s' "$FIXTURE_PASSWORD" > server-password
+chmod 0444 server-password
 docker compose up -d --wait --wait-timeout 180 database
 bash scripts/initialize.sh | tail -n 1 > fixture/code
 grep -qEx '[a-zA-Z0-9_-]{43}' fixture/code
-docker compose up -d application
+docker compose up -d --wait --wait-timeout 180 application
 curl --cacert fixture/ca.pem --silent --show-error --fail --max-time 4 --retry 50 \
   --retry-all-errors --retry-delay 2 "$BUSYSTACK_PUBLIC_BASE_URL/actuator/health/readiness" |
   python3 -c 'import json,sys; assert json.load(sys.stdin)["status"]=="UP"'
@@ -73,8 +63,7 @@ openssl x509 -req -days 2 -in idp.csr -CA fixture/ca.pem -CAkey ca.key -CAcreate
 # The application's private key remains in its independent PKCS#12 file.
 chmod 0444 server.key server.pem
 cp fixture/ca.pem ca.pem
-printf '%s' "$FIXTURE_PASSWORD" > server-password
-chmod 0444 ca.pem server-password
+chmod 0444 ca.pem
 issuer=$(python3 "$source_root/qualification/keycloak/configure.py")
 port=${issuer#https://idp.identity.test:}
 port=${port%%/*}
@@ -93,7 +82,7 @@ scenario(){
     -e BUSYSTACK_BROWSER_URL="$BUSYSTACK_PUBLIC_BASE_URL" -e SCENARIO="$1" "$browser"
 }
 start_service(){
-  docker compose up -d --no-deps application
+  docker compose up -d --wait --wait-timeout 180 --no-deps application
   curl --cacert fixture/ca.pem --silent --show-error --fail --max-time 4 --retry 50 \
     --retry-all-errors --retry-delay 2 "$BUSYSTACK_PUBLIC_BASE_URL/actuator/health/readiness" |
     python3 -c 'import json,sys; assert json.load(sys.stdin)["status"]=="UP"'
