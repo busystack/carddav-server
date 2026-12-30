@@ -16,6 +16,7 @@ import java.util.*;
 import javax.xml.namespace.QName;
 import org.busystack.dav.config.DeploymentProperties;
 import org.busystack.dav.http.*;
+import org.busystack.dav.identity.PrincipalDirectory;
 import org.busystack.dav.protocol.*;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.core.Authentication;
@@ -114,8 +115,9 @@ class AddressBooks {
   private Reply dispatch(HttpServletRequest r,UUID owner,List<String> path,byte[] body) {
     String method=r.getMethod();
     if (method.equals("OPTIONS")) return new Reply(200);
-    if (path.isEmpty() || path.equals(List.of("principals",owner.toString()))
-        || path.equals(List.of("addressbooks",owner.toString()))) {
+    if(!path.isEmpty()&&path.getFirst().equals("principals"))return principals(r,body,owner);
+    if (path.isEmpty() || path.equals(List.of("addressbooks",owner.toString()))) {
+      if(method.equals("REPORT"))return directoryReport(r,owner,path,null,null,parse(body));
       if (!method.equals("PROPFIND")) throw new DavException(405,null);
       return properties(r,body,owner,path,null,null);
     }
@@ -173,6 +175,8 @@ class AddressBooks {
     if(method.equals("PROPFIND"))return properties(r,body,owner,path,book,existing);
     if(method.equals("REPORT")){
       var query=parse(body);
+      if(PrincipalDirectory.handles(query)||is(query,DAV,"expand-property"))
+        return directoryReport(r,owner,path,book,existing,query);
       if(is(query,DAV,"sync-collection") && r.getHeader("Depth")!=null &&
           (!r.getHeader("Depth").equals("0")||Collections.list(r.getHeaders("Depth")).size()!=1))
         throw new DavException(400,null);
@@ -286,16 +290,87 @@ class AddressBooks {
         """,book.id(),revision,name,body,version,etag,book.id(),name,book.id(),name);
   }
 
+
+  private PrincipalDirectory directory(UUID actor) {
+    return new PrincipalDirectory(db,actor,deployment.davRoot()+"principals/",Set.of(),
+        id->id.equals(actor)?Map.of(card("addressbook-home-set"),home(id)):Map.of());
+  }
+
+  private Reply principals(HttpServletRequest req,byte[] body,UUID actor) {
+    var directory=directory(actor);
+    UUID id=directory.target(req.getRequestURI());
+    var depth=Collections.list(req.getHeaders("Depth"));
+    if(req.getMethod().equals("PROPFIND")){
+      if(depth.size()!=1||!Set.of("0","1").contains(depth.getFirst()))
+        throw new DavException(403,d("propfind-finite-depth"));
+      var request=body.length==0?null:parse(body);
+      if(request!=null&&!is(request,DAV,"propfind"))throw new DavException(400,null);
+      var response=add(document(),d("multistatus"));
+      directory.describe(response,id,request,ExpandProperty.depth(depth));
+      return new Reply(207,response);
+    }
+    if(!req.getMethod().equals("REPORT"))throw new DavException(405,null);
+    var selection=parse(body);
+    var result=directory.report(selection,depth,true,id,Set.of(id==null?actor:id),
+        (parent,href,props)->resolveReference(parent,actor,directory,href,props));
+    return new Reply(result.status(),result.body());
+  }
+
+  private Reply directoryReport(HttpServletRequest req,UUID actor,List<String> path,
+      Book book,Entry item,Element report) {
+    var directory=directory(actor);
+    var depths=Collections.list(req.getHeaders("Depth"));
+    if(is(report,DAV,"expand-property")){
+      var expansion=new ExpandProperty(report);
+      var multi=add(document(),d("multistatus"));
+      walk(multi,actor,path,book,item,expansion.selection(),ExpandProperty.depth(depths));
+      expansion.expand(multi,(parent,href,props)->resolveReference(parent,actor,directory,href,props));
+      return new Reply(207,multi);
+    }
+    var result=directory.report(report,depths,false,null,Set.of(actor),null);
+    return new Reply(result.status(),result.body());
+  }
+
+  private void resolveReference(Element parent,UUID actor,PrincipalDirectory directory,String href,Element props) {
+    var path=parts(href);
+    if(!path.isEmpty()&&path.getFirst().equals("principals")){
+      UUID id=directory.target(DavUris.rawPath(href,deployment.publicBaseUrl()));
+      directory.describe(parent,id,props,0);
+      return;
+    }
+    if(path.isEmpty()){
+      describe(parent,actor,deployment.davRoot(),props,null,null,false);
+      return;
+    }
+    if(path.size()<2||path.size()>4||!path.subList(0,2).equals(List.of("addressbooks",actor.toString())))
+      throw new DavException(404,null);
+    if(path.size()==2){
+      describe(parent,actor,home(actor),props,null,null,false);
+      return;
+    }
+    var books=db.query("SELECT * FROM public.address_books WHERE owner_id=? AND name=?",
+        this::book,actor,path.get(2));
+    if(books.isEmpty())throw new DavException(404,null);
+    var book=books.getFirst();
+    var entry=path.size()==4?find(book.id(),path.getLast()):null;
+    if(path.size()==4&&entry==null)throw new DavException(404,null);
+    walk(parent,actor,path,book,entry,props,0);
+  }
+
   private Reply properties(HttpServletRequest req,byte[] body,UUID owner,List<String> path,Book book,Entry entry){
     String depth=req.getHeader("Depth");
     if(!List.of("0","1").contains(depth==null?"":depth)) throw new DavException(403,d("propfind-finite-depth"));
     Element request=body.length==0?null:parse(body);
     if(request!=null && !is(request,DAV,"propfind"))throw new DavException(400,null);
     var root=add(document(),d("multistatus"));
-    String href=path.isEmpty()?deployment.davRoot():book!=null?url(owner,book)+(entry==null?"":DavUris.encode(entry.name())):
-        path.getFirst().equals("principals")?principal(owner):home(owner);
+    walk(root,owner,path,book,entry,request,Integer.parseInt(depth));
+    return new Reply(207,root);
+  }
+
+  private void walk(Element root,UUID owner,List<String> path,Book book,Entry entry,Element request,int depth){
+    String href=path.isEmpty()?deployment.davRoot():book!=null?url(owner,book)+(entry==null?"":DavUris.encode(entry.name())):home(owner);
     describe(root,owner,href,request,book,entry,false);
-    if(depth.equals("1")&&entry==null) {
+    if(depth>0&&entry==null) {
       if(book!=null) {
         db.query("SELECT * FROM public.address_objects WHERE book_id=? ORDER BY name",ps->{
           ps.setObject(1,book.id());ps.setFetchSize(8);
@@ -305,21 +380,20 @@ class AddressBooks {
         });
       } else if(href.equals(home(owner))) {
         for(var child:db.query("SELECT * FROM public.address_books WHERE owner_id=? ORDER BY name",this::book,owner))
-          describe(root,owner,url(owner,child),request,child,null,false);
+          walk(root,owner,List.of("addressbooks",owner.toString(),child.name()),child,null,request,depth-1);
+      } else if(path.isEmpty()){
+        directory(owner).describe(root,null,request,depth-1);
       }
     }
-    return new Reply(207,root);
   }
 
   private void describe(Element root,UUID owner,String href,Element request,Book book,Entry item,boolean report){
     var response=add(root,d("response"));
     text(response,d("href"),href);
-    boolean principal=href.equals(principal(owner));
     Set<QName> supported=new LinkedHashSet<>(List.of(d("resourcetype"),d("displayname"),d("current-user-principal"),d("owner")));
     var dead=PropertyUpdate.decode(item!=null?item.dead():book!=null?book.dead():null);
     supported.addAll(dead.keySet());
-    if(principal)supported.addAll(List.of(d("principal-URL"),card("addressbook-home-set")));
-    if(book!=null)supported.add(d("supported-report-set"));
+    supported.addAll(List.of(d("principal-collection-set"),d("supported-report-set")));
     if(item!=null) {
       supported.addAll(List.of(d("getetag"),d("getcontenttype"),d("getcontentlength"),d("getlastmodified")));
       if(report)supported.add(card("address-data"));
@@ -332,7 +406,7 @@ class AddressBooks {
     else if(names)requested.addAll(supported);
     else {
       for(var key:supported)
-        if((dead.containsKey(key)&&!NS.equals(key.getNamespaceURI()))||DAV.equals(key.getNamespaceURI())&&!List.of("owner","current-user-principal","sync-token","supported-report-set").contains(key.getLocalPart()))requested.add(key);
+        if((dead.containsKey(key)&&!NS.equals(key.getNamespaceURI()))||DAV.equals(key.getNamespaceURI())&&!List.of("owner","current-user-principal","principal-collection-set","sync-token","supported-report-set").contains(key.getLocalPart()))requested.add(key);
       var include=request==null?null:child(request,DAV,"include");
       if(include!=null)for(var prop:children(include))requested.add(name(prop));
     }
@@ -346,17 +420,19 @@ class AddressBooks {
         switch(key.getLocalPart()){
           case "resourcetype" -> {
             var type=add(props,key);
-            if(principal)add(type,d("principal"));
-            else if(item==null){add(type,d("collection"));if(book!=null)add(type,card("addressbook"));}
+            if(item==null){add(type,d("collection"));if(book!=null)add(type,card("addressbook"));}
           }
           case "displayname" -> text(props,key,item!=null?item.name():book!=null?book.display():"Contacts");
-          case "current-user-principal","owner","principal-URL" -> text(add(props,key),d("href"),principal(owner));
-          case "addressbook-home-set" -> text(add(props,key),d("href"),home(owner));
+          case "current-user-principal","owner" -> text(add(props,key),d("href"),principal(owner));
+          case "principal-collection-set" -> text(add(props,key),d("href"),deployment.davRoot()+"principals/");
           case "sync-token" -> text(props,key,book.token());
           case "max-resource-size" -> text(props,key,"1048576");
           case "supported-report-set" -> {
             var reports=add(props,key);
-            for(var reportName:List.of(card("addressbook-multiget"),card("addressbook-query"),d("sync-collection"))){
+            for(var reportName:PrincipalDirectory.REPORTS)
+              if(!reportName.equals(d("principal-match")))
+                add(add(add(reports,d("supported-report")),d("report")),reportName);
+            if(book!=null)for(var reportName:List.of(card("addressbook-multiget"),card("addressbook-query"),d("sync-collection"))){
               if(item==null||!reportName.equals(d("sync-collection")))
                 add(add(add(reports,d("supported-report")),d("report")),reportName);
             }

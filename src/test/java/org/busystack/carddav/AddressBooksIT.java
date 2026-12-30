@@ -226,4 +226,28 @@ class AddressBooksIT {
     assertThat(sendAs("GET",member,"",aliceAuth).body()).isEqualTo(original);
     assertThat(sendAs("GET",member,"",aliceAuth).headers().firstValue("ETag")).hasValue(tag);
   }
+
+  @Test
+  void expandsOnlyAuthorizedHrefsAndRestrictsPrincipalSearch() throws Exception {
+    var expand="<expand-property xmlns='DAV:'><property name='current-user-principal'>"
+        +"<property name='displayname'/><property name='principal-URL'><property name='resourcetype'/>"
+        +"</property><property name='addressbook-home-set' namespace='urn:ietf:params:xml:ns:carddav'><property name='displayname'/></property></property><property name='absent' namespace='urn:test'/></expand-property>";
+    var result=sendAs("REPORT","/",expand,aliceAuth);
+    assertThat(result.statusCode()).isEqualTo(207);
+    assertThat(result.body()).contains("/team/dav/principals/"+alice+"/","Alice &amp; Calendar",
+        "404 Not Found","principal-URL","resourcetype","Contacts").doesNotContain("Bob Tasks",bob.toString());
+    assertThat(sendAs("REPORT","/",expand.replace("displayname","bad:name"),aliceAuth)
+        .statusCode()).isEqualTo(400);
+    var find="<principal-property-search xmlns='DAV:'><property-search><prop><displayname/>"
+        +"</prop><match>a</match></property-search><prop><displayname/></prop>"
+        +"<apply-to-principal-collection-set/></principal-property-search>";
+    var matches=sendAs("REPORT","/",find,aliceAuth,"Depth","0");
+    assertThat(matches.statusCode()).isEqualTo(207);
+    assertThat(matches.body()).contains("Alice &amp; Calendar").doesNotContain("Bob Tasks");
+    assertThat(sendAs("REPORT","/",find,aliceAuth,"Depth","1").statusCode()).isEqualTo(400);
+    var hidden=HttpRequest.newBuilder(URI.create("https://127.0.0.1:"+port+"/team/dav/principals/"+bob+"/"))
+        .header("Authorization",aliceAuth).header("Depth","0")
+        .method("PROPFIND",HttpRequest.BodyPublishers.noBody()).build();
+    assertThat(http.send(hidden,HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(404);
+  }
 }
