@@ -25,7 +25,7 @@ test "$(docker inspect --format '{{index .Config.Labels "org.opencontainers.imag
 test "$(docker run --rm --entrypoint sha256sum "$image" application.jar | cut -d' ' -f1)" = "$(sha256sum "target/$jar" | cut -d' ' -f1)"
 docker save "$image" | gzip -n > "$out/image.tar.gz"
 cp "target/$jar" compose.yaml tls.yaml README.md LICENSE NOTICE THIRD-PARTY-NOTICES "$out/"
-cp scripts/{init-db,initialize,backup,restore}.sh "$out/scripts/"
+cp scripts/{init-db,initialize,backup,restore,recover-local}.sh "$out/scripts/"
 cp target/classes/META-INF/sbom/application.cdx.json "$out/"
 mkdir -p "$out/docs"
 cp README.md "$out/docs/GETTING_STARTED.md"

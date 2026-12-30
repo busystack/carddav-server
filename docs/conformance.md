@@ -74,6 +74,18 @@ requires Depth 0 for addressbook-multiget despite the contradictory examples.
 The grouped filter and projection test accepts Depth 0 and rejects Depth 1.
 The report discovery test checks that address-data is absent from allprop.
 
+## Recovery of an installed service
+
+The root HTTPS browser job creates a contact and a namespaced property through
+DAV. It stops the source application, backs it up, restores into a second
+Compose project and checks the rotated recovery epoch and absence of
+active accounts, credentials, sessions and OAuth authorizations. It
+recovers two identities offline and reconnects the same Keycloak service
+to the isolated project. The recovered browser scenario enrolls new
+passkeys, checks exact content and properties with new credentials and
+requires pre-restore credentials to remain invalid. The second identity
+must still be unable to read the first identity's private resource.
+
 ## Qualification boundary
 
 The value index covers property occurrences including extensions. The final
