@@ -3,6 +3,8 @@
 Development branch for a standalone service. No official release or
 full protocol qualification is available yet.
 
+The [conformance matrix](docs/conformance.md) maps behavior to tests and records open qualification work.
+
 ## Build
 
 Use Temurin 25, Docker and the checked-in Maven wrapper. The GitHub workflow
@@ -45,8 +47,8 @@ Start at `/.well-known/carddav` or `/dav/` relative to the configured base.
 Request DAV:current-user-principal, then CARDDAV:addressbook-home-set.
 Use extended MKCOL at `/dav/addressbooks/{account UUID}/{book}/`. One vCard
 occupies each member. Submitted vCard 3.0 and 4.0 bytes are retained independently
-of the field index. Reports and GET are bounded separately. The current owner
-profile has no cross-account grants. The implementation is under qualification.
+of the field index. Reports and GET are bounded separately. Owners can share
+books with local accounts and groups as described below. The implementation is under qualification.
 
 ## Offline backup and isolated restoration
 

@@ -214,7 +214,17 @@ class AddressBooks {
       if(is(query,DAV,"sync-collection") && r.getHeader("Depth")!=null &&
           (!r.getHeader("Depth").equals("0")||Collections.list(r.getHeaders("Depth")).size()!=1))
         throw new DavException(400,null);
-      return report(owner,book,existing,query);
+      String depth = r.getHeader("Depth");
+      if (is(query, NS, "addressbook-query") || is(query, NS, "addressbook-multiget")) {
+        if (Collections.list(r.getHeaders("Depth")).size() != 1
+            || !Set.of("0", "1", "infinity").contains(depth)
+            || is(query, NS, "addressbook-multiget") && !depth.equals("0"))
+          throw new DavException(400, null);
+        var selected = child(query, DAV, "prop");
+        if (selected != null)
+          for (var data : children(selected, NS, "address-data")) ContactQuery.version(data);
+      }
+      return report(owner,book,existing,query,depth);
     }
     if(method.equals("ACL")||transfer||method.equals("DELETE")||method.equals("PUT")||method.equals("PROPPATCH"))
       HttpConditions.write(r).check(existing==null?null:existing.etag(),!member||existing!=null,
@@ -523,7 +533,7 @@ class AddressBooks {
     text(response,d("status"),"HTTP/1.1 404 Not Found");
   }
 
-  private Reply report(UUID owner,Book book,Entry member,Element request){
+  private Reply report(UUID owner,Book book,Entry member,Element request,String depth){
     var root=add(document(),d("multistatus"));
     var base=url(book);
     if(is(request,NS,"addressbook-multiget")){
@@ -543,12 +553,16 @@ class AddressBooks {
       ContactQuery.validate(filter);
       var limit=child(request,NS,"limit");
       int maximum=limit==null?1000:ContactQuery.limit(required(limit,NS,"nresults"));
+      if (member == null && "0".equals(depth)) return new Reply(207,root);
       var count=new int[]{0};
-      db.query("SELECT * FROM public.address_objects WHERE book_id=? ORDER BY name",ps->{
-        ps.setObject(1,book.id());ps.setFetchSize(8);
+      String scope = member == null ? "" : " AND id=?";
+      db.query("SELECT * FROM public.address_objects WHERE book_id=?"+scope+" ORDER BY name",ps->{
+        ps.setObject(1,book.id());
+        if (member != null) ps.setObject(2,member.id());
+        ps.setFetchSize(8);
       },(org.springframework.jdbc.core.RowCallbackHandler)rs->{
         var item=entry(rs,0);
-        if(member!=null&&!member.id().equals(item.id()))return;
+        if(count[0]>maximum)return;
         if(!ContactQuery.matches(filter,Contact.parse(item.content())))return;
         if(++count[0]<=maximum)describe(root,owner,base+DavUris.encode(item.name()),request,book,item,true);
       });

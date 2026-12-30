@@ -315,4 +315,80 @@ class AddressBooksIT {
     assertThat(sendAs("OPTIONS",path,"",aliceAuth).headers().firstValue("DAV").orElseThrow())
         .contains("extended-mkcol");
   }
+
+  @Test
+  void groupedFiltersProjectionAndExtendedVcardFieldsKeepTheWholeObjectValidator() throws Exception {
+    String book=home+"families/", member=book+"extended.vcf";
+    createBook(book);
+    String raw=contact(UUID.randomUUID().toString()).replace("FN:Test",
+        "FN:Åsa Ångström\r\nN;JSCOMPS=\";1;0\":Ångström;Åsa;;;;;\r\n"
+        +"ADR:;;54321 Oak St;Reston;;;;;;;Oak St;54321;;;;;;\r\n"
+        +"PRONOUNS;LANGUAGE=en:she/her\r\n"
+        +"item1.EMAIL;TYPE=work,voice:work@example.org\r\n"
+        +"item2.EMAIL;TYPE=home:personal@example.org\r\n"
+        +"item1.X-EXTRA;X-LABEL=\"A^^B^'C^nD^x^N\":Snow\r\n 雪\r\n"
+        +"PHOTO:data:image/png;base64,iVBORw0KGgo=");
+    var created=sendAs("PUT",member,raw,aliceAuth,"Content-Type","text/vcard;version=4.0");
+    assertThat(created.statusCode()).isEqualTo(201);
+    var etag=created.headers().firstValue("ETag").orElseThrow();
+    String ns=" xmlns:D='DAV:' xmlns:C='urn:ietf:params:xml:ns:carddav'>";
+    String props="<D:prop><D:getetag/><C:address-data version='4.0'>"
+        +"<C:prop name='ITEM2.email'/><C:prop name='item1.X-EXTRA' novalue='yes'/>"
+        +"<C:prop name='N'/><C:prop name='ADR'/><C:prop name='PRONOUNS'/></C:address-data></D:prop>";
+    String query="<C:addressbook-query"+ns+props+"<C:filter test='allof'>"
+        +"<C:prop-filter name='item1.email' test='allof'>"
+        +"<C:text-match match-type='starts-with'>Work@</C:text-match>"
+        +"<C:text-match match-type='ends-with'>.org</C:text-match>"
+        +"<C:param-filter name='type'><C:text-match match-type='equals'>WORK</C:text-match></C:param-filter>"
+        +"</C:prop-filter><C:prop-filter name='X-EXTRA' test='allof'>"
+        +"<C:text-match>ow雪</C:text-match><C:param-filter name='X-LABEL'>"
+        +"<C:text-match match-type='equals'>A^B&quot;C&#10;D^x^N</C:text-match></C:param-filter>"
+        +"</C:prop-filter><C:prop-filter name='FN'><C:text-match>a\u030asa</C:text-match></C:prop-filter>"
+        +"<C:prop-filter name='EMAIL'><C:text-match negate-condition='yes'>.com</C:text-match></C:prop-filter>"
+        +"</C:filter></C:addressbook-query>";
+    var report=sendAs("REPORT",book,query,aliceAuth,"Depth","1");
+    assertThat(report.statusCode()).isEqualTo(207);
+    assertThat(report.body()).contains("extended.vcf",etag.substring(1,etag.length()-1),
+        "personal@example.org","item1.X-EXTRA","JSCOMPS","Oak St;54321","she/her")
+        .doesNotContain("work@example.org","Snow","PHOTO:");
+    assertThat(sendAs("REPORT",book,query.replace("item1.email","item2.email"),aliceAuth,"Depth","1").body())
+        .doesNotContain("extended.vcf");
+    assertThat(sendAs("REPORT",book,query.replace("<C:text-match>a","<C:text-match collation='i;ascii-casemap'>a"),
+        aliceAuth,"Depth","1").body()).doesNotContain("extended.vcf");
+    assertThat(sendAs("REPORT",member,query,aliceAuth,"Depth","0").body()).contains("extended.vcf");
+    assertThat(sendAs("REPORT",book,query,aliceAuth,"Depth","0").body()).doesNotContain("extended.vcf");
+    assertThat(sendAs("REPORT",book,query,aliceAuth).statusCode()).isEqualTo(400);
+    String multi="<C:addressbook-multiget"+ns+props+"<D:href>/team/dav"+member+"</D:href>"
+        +"<D:href>/team/dav"+book+"absent.vcf</D:href></C:addressbook-multiget>";
+    assertThat(sendAs("REPORT",book,multi,aliceAuth,"Depth","1").statusCode()).isEqualTo(400);
+    assertThat(sendAs("REPORT",book,multi,aliceAuth,"Depth","0").body())
+        .contains("personal@example.org","absent.vcf","404 Not Found").doesNotContain("work@example.org");
+    assertThat(sendAs("GET",member,"",aliceAuth).body()).isEqualTo(raw);
+  }
+
+  @Test
+  void reportDiscoveryPreconditionsAndLimitedQueriesOnBooksAndMembers() throws Exception {
+    String book=home+"reporting/", member=book+"a.vcf";
+    createBook(book);
+    for (String name : List.of("a","b"))
+      assertThat(sendAs("PUT",book+name+".vcf",contact(UUID.randomUUID().toString()),aliceAuth).statusCode())
+          .isEqualTo(201);
+    String ns=" xmlns:D='DAV:' xmlns:C='urn:ietf:params:xml:ns:carddav'>";
+    String names="<D:propfind"+ns+"<D:prop><D:supported-report-set/><C:address-data/></D:prop></D:propfind>";
+    for (String resource : List.of(book,member)) {
+      assertThat(sendAs("PROPFIND",resource,names,aliceAuth,"Depth","0").body())
+          .contains("addressbook-multiget","addressbook-query","expand-property","404 Not Found");
+      assertThat(sendAs("PROPFIND",resource,"",aliceAuth,"Depth","0").body())
+          .doesNotContain("supported-report-set","address-data","supported-collation-set","max-resource-size");
+    }
+    String query="<C:addressbook-query"+ns+"<D:prop><D:getetag/></D:prop><C:filter/>"
+        +"<C:limit><C:nresults>1</C:nresults></C:limit></C:addressbook-query>";
+    assertThat(sendAs("REPORT",book,query,aliceAuth,"Depth","infinity").body())
+        .contains("a.vcf","507 Insufficient Storage","number-of-matches-within-limits").doesNotContain("b.vcf");
+    assertThat(sendAs("REPORT",book,query.replace("<D:getetag/>","<C:address-data version='9.0'/>"),
+        aliceAuth,"Depth","0").body()).contains("supported-address-data");
+    assertThat(sendAs("REPORT",book,query.replace("<C:filter/>","<C:filter><C:prop-filter name='X-UNUSED'>"
+        +"<C:text-match collation='invalid'>text</C:text-match></C:prop-filter></C:filter>"),
+        aliceAuth,"Depth","1").body()).contains("supported-collation");
+  }
 }

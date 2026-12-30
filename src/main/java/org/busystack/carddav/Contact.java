@@ -14,7 +14,17 @@ import org.busystack.dav.protocol.DavException;
 
 record Contact(String uid, String version, List<Field> fields) {
   static final String NS = "urn:ietf:params:xml:ns:carddav";
-  record Field(String name, String raw, String value) {}
+  record Field(String name, String raw, String value) {
+    boolean matches(String selector) {
+      return matchesName(selector, raw.split(";", 2)[0]);
+    }
+  }
+
+  // RFC 6352 §§10.4.2, 10.5.1. A bare name includes every group.
+  static boolean matchesName(String selector, String key) {
+    return selector.equalsIgnoreCase(selector.indexOf('.') < 0
+        ? key.substring(key.lastIndexOf('.') + 1) : key);
+  }
 
   static QName card(String local) { return new QName(NS, local); }
   static DavException invalid() { return new DavException(403, card("valid-address-data")); }
@@ -37,7 +47,7 @@ record Contact(String uid, String version, List<Field> fields) {
         String raw = line.substring(0,colon);
         String key = raw.split(";",2)[0];
         String name = key.substring(key.lastIndexOf('.')+1).toUpperCase(Locale.ROOT);
-        if (name.equals("BEGIN") || name.equals("END") || !name.matches("[A-Z0-9-]+")) throw invalid();
+        if (name.equals("BEGIN") || name.equals("END") || !key.matches("(?:[a-zA-Z0-9-]+\\.)?[a-zA-Z0-9-]+")) throw invalid();
         fields.add(new Field(name, raw, line.substring(colon+1)));
         if (fields.size()>4096) throw new DavException(403, card("max-resource-size"));
       }
@@ -47,6 +57,7 @@ record Contact(String uid, String version, List<Field> fields) {
       String version = versions.getFirst().value();
       if (!List.of("3.0","4.0").contains(version))
         throw new DavException(403, card("supported-address-data"));
+      if (version.equals("4.0") && !fields.getFirst().name().equals("VERSION")) throw invalid();
       var parsed = Ezvcard.parse(text).all();
       if (parsed.size()!=1) throw invalid();
       var model = parsed.getFirst();

@@ -1,0 +1,48 @@
+# CardDAV implementation and test matrix
+
+This tracks the development candidate. A row maps an obligation to a test
+and describes its scope. Use the CI run for the exact commit as the pass
+record. Missing rows and partial coverage remain open for release review.
+
+Run `./mvnw clean verify` with the staged common repository as described in
+the README. `AddressBooksIT` runs an HTTPS server at /team with
+PostgreSQL 18.6 and local application credentials.
+The separate package tests load the built image. The browser fixture uses
+a trusted test CA, Chromium, virtual WebAuthn and a single TLS connector.
+It starts without a provider, then adds the pinned Keycloak realm.
+
+## Shared requirements
+
+| Reference and decision | Implementation and observable result | Executable evidence |
+| --- | --- | --- |
+| [RFC 9110 §§8,13](https://www.rfc-editor.org/rfc/rfc9110), [RFC 4918 §10.4](https://www.rfc-editor.org/rfc/rfc4918#section-10.4) | AddressBooks, HttpConditions and DavIf evaluate validators and token conditions. A stale write returns 412 without publication. | isolatedBooksPreserveOriginalVcardsAndRejectUidConflicts |
+| RFC 4918 §§8,9.1,9.2,13,14 | AddressBooks, DavXml and PropertyUpdate handle namespace-qualified properties, ordered changes and per-property failures. A protected update rolls back sibling changes. | negotiatedRepresentationsAndOrderedPropertyChangesPreserveTheSource |
+| [RFC 5689 §3](https://www.rfc-editor.org/rfc/rfc5689#section-3) | ExtendedMkcol applies ordered set operations atomically. A bad property prevents creation. OPTIONS includes extended-mkcol. | extendedCollectionCreationCommitsAllPropertiesOrNone |
+| [RFC 3744 §§3–9](https://www.rfc-editor.org/rfc/rfc3744), [RFC 5397 §3](https://www.rfc-editor.org/rfc/rfc5397#section-3) | PrincipalDirectory, DavAcl and AddressAccess resolve current user, visible principals, owner and group grants. Unreadable resources give 404. The supported ACL subset is positive grants with protected owner. | grantsAreAtomicAndRevocationFencesAccessAndContinuations |
+| [RFC 3253 §3.8](https://www.rfc-editor.org/rfc/rfc3253#section-3.8), RFC 3744 §9 | ExpandProperty and PrincipalDirectory restrict expansion to local authorized hrefs. Principal search requires Depth 0. | expandsOnlyAuthorizedHrefsAndRestrictsPrincipalSearch |
+| [RFC 6578 §§2–3](https://www.rfc-editor.org/rfc/rfc6578) | SyncWindow and AddressBooks fix the through revision across retries. 207 includes a 507 response when another page is needed. Revoked readers cannot resume. | retryAfterConcurrentDeletionUsesTheOriginalSnapshot, grantsAreAtomicAndRevocationFencesAccessAndContinuations |
+| RFC 4918 §20.1, [RFC 7616 §§3,5](https://www.rfc-editor.org/rfc/rfc7616), [RFC 7617 §2](https://www.rfc-editor.org/rfc/rfc7617#section-2) | The current Digest profile uses RFC 7616, which obsoletes RFC 2617. DavDigest requires explicit enablement on HTTPS with separate SHA-256 credentials. Basic uses its own application secret. No MD5. Nonce state is process-local. | qualification/browser/passkeys.mjs, common DavDigestIT and SpringDigestIT |
+| Local and optional upstream sign-in | AccountHome and common identity services require local MFA, preserve the linked UUID, revoke previous credentials and check federation freshness. Browser cookies alone cannot authorize DAV. | scripts/verify-browser.sh and qualification/browser/passkeys.mjs |
+
+## Address books
+
+| Reference and decision | Implementation and observable result | AddressBooksIT method |
+| --- | --- | --- |
+| [RFC 6352 §§5–6](https://www.rfc-editor.org/rfc/rfc6352#section-5), [RFC 2426](https://www.rfc-editor.org/rfc/rfc2426), [RFC 6350 §§3,6](https://www.rfc-editor.org/rfc/rfc6350) | Contact validates a single UTF-8 card up to 1 MiB, with VERSION, FN and UID, plus N for 3.0. AddressBooks.put commits the submitted bytes, UID, extracted fields and change together. Duplicate or replaced UID gives 403 no-uid-conflict with an href. | isolatedBooksPreserveOriginalVcardsAndRejectUidConflicts |
+| RFC 6352 §6 and RFC 4918 §§9.8–9.9 | AddressBooks locks both books in UUID order. Transfer rejection preserves the source and destination. | transfersDoNotLoseTheSourceOrOverwriteADifferentUid |
+| RFC 6352 §§6,8.4,10.4 | ContactQuery negotiates GET using Accept. Converted bytes have their own validator. Projection keeps the complete resource validator. address-data is a report element. | negotiatedRepresentationsAndOrderedPropertyChangesPreserveTheSource, groupedFiltersProjectionAndExtendedVcardFieldsKeepTheWholeObjectValidator |
+| RFC 6352 §§7,8.1,8.6,10.6 | Explicit PROPFIND advertises query, multiget and expansion on both resources. allprop omits special capabilities. Truncation includes a 507 response. | reportDiscoveryPreconditionsAndLimitedQueriesOnBooksAndMembers |
+| RFC 6352 §§8.3,8.6–8.7,10.5, [RFC 4790 §4.2](https://www.rfc-editor.org/rfc/rfc4790#section-4.2), [RFC 5051 §2](https://www.rfc-editor.org/rfc/rfc5051#section-2) | Contact.collate applies titlecase then compatibility decomposition per code point by default. ASCII folding changes only a–z. ContactQuery checks each property occurrence including group selectors, parameter lists, boolean tests, negation and the four match operations. Unsupported collations give 403 even without candidates. Query requires Depth, multiget requires 0. | groupedFiltersProjectionAndExtendedVcardFieldsKeepTheWholeObjectValidator, reportDiscoveryPreconditionsAndLimitedQueriesOnBooksAndMembers |
+| [RFC 6868 §3](https://www.rfc-editor.org/rfc/rfc6868#section-3), [RFC 9554](https://www.rfc-editor.org/rfc/rfc9554), [RFC 9555](https://www.rfc-editor.org/rfc/rfc9555), [RFC 9982](https://www.rfc-editor.org/rfc/rfc9982) | Parameter matching decodes caret sequences. The original data and same-version projections preserve additional N and ADR components, PRONOUNS and JSCOMPS. The optional JSContact UID rule does not remove the CardDAV UID requirement. | groupedFiltersProjectionAndExtendedVcardFieldsKeepTheWholeObjectValidator |
+
+## Qualification boundary
+
+The value index covers property occurrences including extensions. The final
+filter scans submitted cards so a non-indexed parameter cannot disappear.
+The server bounds each query at 1,000 matches and each card at 4,096 fields.
+Large address books need separate latency and memory measurements.
+The tests above do not yet cover every vCard grammar rule, extension
+conversion, collation edge case, ACL privilege, discovery environment,
+concurrent writer or recovery scenario. No scheduling, DeltaV, JSContact
+or Class 2 capability is offered. Full Class 3 qualification, a complete
+normative and errata review and final release approval remain open.

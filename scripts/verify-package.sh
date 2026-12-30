@@ -32,7 +32,32 @@ INSERT INTO public.dav_credentials(id,account_id,label,verifier,expires_at) SELE
 INSERT INTO public.address_books(owner_id,name,display_name) SELECT id,'sample','Contacts' FROM public.accounts;
 INSERT INTO public.address_objects(book_id,name,uid,content,version,etag)
   SELECT id,'a.vcf','a',E'BEGIN:VCARD\r\nVERSION:4.0\r\nUID:a\r\nFN:Alice\r\nEND:VCARD\r\n'::bytea,'4.0','"v1"' FROM public.address_books;
+INSERT INTO public.sharing_groups(id,name,created_by) SELECT gen_random_uuid(),'Readers',id FROM public.accounts;
+INSERT INTO public.address_grants(book_id,principal_id,writable,position)
+  SELECT b.id,g.id,false,0 FROM public.address_books b CROSS JOIN public.sharing_groups g;
+UPDATE public.address_books SET revision=2;
+UPDATE public.address_objects SET dead='<prop xmlns="DAV:"><label xmlns="urn:restore">original</label></prop>'::bytea;
+INSERT INTO public.contact_values(card_id,ordinal,property,value)
+  SELECT id,0,'FN','Alice' FROM public.address_objects;
+INSERT INTO public.contact_changes(book_id,revision,name,content,etag,version,modified_at,dead)
+  SELECT book_id,1,name,convert_to(replace(convert_from(content,'UTF8'),'Alice','Old'), 'UTF8'),'"v0"',version,modified_at,null
+    FROM public.address_objects
+  UNION ALL
+  SELECT book_id,2,name,content,etag,version,modified_at,dead FROM public.address_objects;
 SQL
+snapshot() {
+  sql <<'SQL'
+SELECT encode(sha256(convert_to(jsonb_build_array(
+  (SELECT jsonb_agg(a) FROM public.address_books a),
+  (SELECT jsonb_agg(a) FROM public.address_objects a),
+  (SELECT jsonb_agg(a) FROM public.address_grants a),
+  (SELECT jsonb_agg(a ORDER BY revision) FROM public.contact_changes a),
+  (SELECT jsonb_agg(a) FROM public.contact_values a)
+)::text,'UTF8')),'hex');
+SQL
+}
+before=$(snapshot)
+[[ "$before" =~ ^[a-f0-9]{64}$ ]]
 epoch=$(sql -c 'SELECT recovery_epoch FROM public.system_state')
 docker compose restart application
 docker compose up -d --wait --wait-timeout 180
@@ -48,4 +73,5 @@ test "$(sql -c 'SELECT count(*) FROM public.accounts WHERE NOT enabled')" = 1
 test "$(sql -c 'SELECT recovery_epoch FROM public.system_state')" != "$epoch"
 test "$(sql -c 'SELECT count(*) FROM public.address_objects')" = 1
 docker compose up -d --wait --wait-timeout 180
+test "$(snapshot)" = "$before"
 echo "Packaged startup, restart and isolated restore passed."

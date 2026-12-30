@@ -26,6 +26,13 @@ final class ContactQuery {
     if (!List.of("3.0","4.0").contains(version)
         || selection.hasAttribute("content-type")&&!"text/vcard".equalsIgnoreCase(selection.getAttribute("content-type")))
       throw new DavException(403,card("supported-address-data"));
+    for (var item : children(selection)) {
+      if (!children(item).isEmpty()) throw new DavException(400, null);
+      if (is(item, NS, "allprop") && children(selection).size() == 1) continue;
+      if (!is(item, NS, "prop") || item.getAttribute("name").isBlank()
+          || item.hasAttribute("novalue") && !Set.of("yes", "no").contains(item.getAttribute("novalue")))
+        throw new DavException(400, null);
+    }
     return version;
   }
 
@@ -91,8 +98,8 @@ final class ContactQuery {
       int delimiter=Contact.delimiter(line,':');
       if(delimiter<1)continue;
       var key=line.substring(0,delimiter).split(";",2)[0];
-      key=key.substring(key.lastIndexOf('.')+1);
-      for(var property:wanted)if(key.equalsIgnoreCase(property.getAttribute("name"))){
+      if (key.equalsIgnoreCase("BEGIN") || key.equalsIgnoreCase("END")) continue;
+      for(var property:wanted)if(Contact.matchesName(property.getAttribute("name"),key)){
         result.append("yes".equals(property.getAttribute("novalue"))?line.substring(0,delimiter+1):line).append("\r\n");
         break;
       }
@@ -125,7 +132,7 @@ final class ContactQuery {
     List<Boolean> values=new ArrayList<>();
     for(var property:children(filter)){
       if(!is(property,NS,"prop-filter")||property.getAttribute("name").isEmpty())throw invalid();
-      var fields=contact.fields().stream().filter(field->field.name().equalsIgnoreCase(property.getAttribute("name"))).toList();
+      var fields=contact.fields().stream().filter(field->field.matches(property.getAttribute("name"))).toList();
       if(child(property,NS,"is-not-defined")!=null){
         if(children(property).size()!=1)throw invalid();
         values.add(fields.isEmpty());
@@ -156,7 +163,7 @@ final class ContactQuery {
             comma=Contact.delimiter(rest,',');
             String value=comma<0?rest:rest.substring(0,comma);
             if(value.length()>=2&&value.startsWith("\"")&&value.endsWith("\""))value=value.substring(1,value.length()-1);
-            parameters.add(value.replace("^^","\0").replace("^'","\"").replace("^n","\n").replace("^N","\n").replace('\0','^'));
+            parameters.add(value.replace("^^","\0").replace("^'","\"").replace("^n","\n").replace('\0','^'));
             rest=rest.substring(comma+1);
           }while(comma>=0);
         }
@@ -177,6 +184,7 @@ final class ContactQuery {
   }
 
   private static boolean textMatch(Element op,String raw) {
+    if (!children(op).isEmpty()) throw invalid();
     String collation=op.getAttribute("collation");
     String target=Contact.collate(raw,collation);
     String value=Contact.collate(scalarText(op),collation);
