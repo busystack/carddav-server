@@ -71,7 +71,10 @@ class AddressBooks {
     try {
       var path=parts(request.getRequestURI());
       byte[] body=request.getInputStream().readNBytes(MAX_REQUEST+1);
-      if (body.length>MAX_REQUEST) throw new DavException(413,null);
+      if (body.length>MAX_REQUEST) {
+        if ("PUT".equals(request.getMethod())) throw new DavException(403,card("max-resource-size"));
+        throw new DavException(413,null);
+      }
       result=transactions.execute(status -> dispatch(request,owner,path,body));
     } catch (DavException failure) {
       if (failure.condition()==null) result=new Reply(failure.status());
@@ -157,6 +160,13 @@ class AddressBooks {
     boolean transfer=method.equals("COPY")||method.equals("MOVE");
     var destination=transfer?destination(r,path):path;
     var targetOwner=namespace(destination);
+    if (transfer && path.size()==3 && !targetOwner.equals(owner))
+      throw new DavException(403,card("addressbook-collection-location-ok"));
+    // Serialize destination name creation, including an initially absent row.
+    if (method.equals("MKCOL") || transfer && path.size()==3) {
+      if (db.queryForList("SELECT id FROM public.accounts WHERE id=? AND enabled FOR NO KEY UPDATE",
+          UUID.class,owner).isEmpty()) throw new DavException(403,null);
+    }
     // Both directions of a cross-book move acquire the same locks in the same order.
     var locked=db.query("""
         SELECT * FROM public.address_books WHERE (owner_id=? AND name=?) OR (owner_id=? AND name=?)
@@ -180,7 +190,7 @@ class AddressBooks {
     Book book=rows.getFirst();
     book.rights.requireRead();
     boolean member=path.size()==4;
-    if(transfer){
+    if(transfer&&member){
       var target=locked.stream().filter(b->b.rights.owner().equals(targetOwner)&&b.name().equals(destination.get(2)))
           .findFirst().orElseThrow(()->new DavException(409,null));
       target.rights.requireWrite(url(target));
@@ -246,6 +256,7 @@ class AddressBooks {
           "application/xml;charset=UTF-8",null);
     }
     if(transfer){
+      if(!member)return transferBook(r,owner,book,destination,locked);
       var target=locked.stream().filter(b->b.rights.owner().equals(targetOwner)&&b.name().equals(destination.get(2))).findFirst()
           .orElseThrow(()->new DavException(409,null));
       var previous=find(target.id(),destination.getLast());
@@ -286,8 +297,53 @@ class AddressBooks {
     throw new DavException(405,null);
   }
 
+  private Reply transferBook(HttpServletRequest request, UUID actor, Book source,
+      List<String> destination, List<Book> locked) {
+    boolean move = "MOVE".equals(request.getMethod());
+    if (move && !source.rights.administrator()) throw DavAcl.denied(url(source), "unbind");
+    String name = destination.getLast();
+    Book previous = locked.stream().filter(book -> book.name().equals(name)
+        && book.rights.owner().equals(actor)).findFirst().orElse(null);
+    if (previous != null) {
+      if ("F".equals(request.getHeader("Overwrite"))) throw new DavException(412, null);
+      db.update("DELETE FROM public.address_books WHERE id=?", previous.id());
+    }
+    if (move) {
+      // Rename in the same owner's namespace. Keep grants, account bindings and history.
+      db.update("UPDATE public.address_books SET name=? WHERE id=?", name, source.id());
+    } else {
+      // RFC 3744 §7.4. Create a new ACL as for MKCOL. The new collection
+      // has its own sync history and the copy contains no deleted members.
+      UUID copy = db.queryForObject("""
+          INSERT INTO public.address_books(owner_id,name,display_name,dead)
+          VALUES (?,?,?,?) RETURNING id
+          """, UUID.class, actor, name, source.display(), source.dead());
+      if (!"0".equals(request.getHeader("Depth"))) {
+        int size = db.update("""
+            INSERT INTO public.address_objects(book_id,name,uid,content,version,etag,dead)
+            SELECT ?,name,uid,content,version,chr(34)||gen_random_uuid()::text||chr(34),dead
+            FROM public.address_objects WHERE book_id=?
+            """, copy, source.id());
+        db.update("""
+            INSERT INTO public.contact_values(card_id,ordinal,property,value)
+            SELECT dest.id,val.ordinal,val.property,val.value
+            FROM public.address_objects orig
+            JOIN public.contact_values val ON val.card_id=orig.id
+            JOIN public.address_objects dest ON dest.book_id=? AND dest.name=orig.name
+            WHERE orig.book_id=?
+            """, copy, source.id());
+        db.update("""
+            INSERT INTO public.contact_changes(book_id,revision,name,content,version,etag,modified_at,dead)
+            SELECT book_id,row_number() OVER (ORDER BY name),name,content,version,etag,modified_at,dead
+            FROM public.address_objects WHERE book_id=?
+            """, copy);
+        db.update("UPDATE public.address_books SET revision=? WHERE id=?", size, copy);
+      }
+    }
+    return new Reply(previous == null ? 201 : 204);
+  }
+
   private List<String> destination(HttpServletRequest r,List<String> source) {
-    if(source.size()!=4)throw new DavException(405,null);
     if(Collections.list(r.getHeaders("Destination")).size()!=1
         || Collections.list(r.getHeaders("Overwrite")).size()>1
         || Collections.list(r.getHeaders("Depth")).size()>1)throw new DavException(400,null);
@@ -297,7 +353,7 @@ class AddressBooks {
       throw new DavException(400,null);
     var target=parts(href);
     if(target.equals(source))throw new DavException(403,null);
-    if(target.size()!=4||href.endsWith("/")||!target.getFirst().equals("addressbooks"))
+    if(target.size()!=source.size()||source.size()==4&&href.endsWith("/")||!target.getFirst().equals("addressbooks"))
       throw new DavException(403,card("addressbook-collection-location-ok"));
     return target;
   }

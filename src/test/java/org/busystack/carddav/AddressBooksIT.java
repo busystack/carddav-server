@@ -391,4 +391,82 @@ class AddressBooksIT {
         +"<C:text-match collation='invalid'>text</C:text-match></C:prop-filter></C:filter>"),
         aliceAuth,"Depth","1").body()).contains("supported-collation");
   }
+
+  @Test
+  void collectionTransfersRespectDepthNamespacePropertiesAndGrantBoundaries() throws Exception {
+    String source=home+"source/", target=home+"target/", renamed=home+"renamed/";
+    String base="https://calendar.example/team/dav";
+    createBook(source);
+    var bytes=contact(UUID.randomUUID().toString());
+    assertThat(sendAs("PUT",source+"a.vcf",bytes,aliceAuth).statusCode()).isEqualTo(201);
+    var patch="<propertyupdate xmlns='DAV:'><set><prop><detail xmlns='urn:test'>kept</detail>"
+        +"</prop></set></propertyupdate>";
+    for (String path : List.of(source,source+"a.vcf"))
+      assertThat(sendAs("PROPPATCH",path,patch,aliceAuth).body()).contains("200 OK");
+    String acl="<acl xmlns='DAV:'><ace><principal><href>/team/dav/principals/"+bob
+        +"/</href></principal><grant><privilege><read/></privilege></grant></ace></acl>";
+    assertThat(sendAs("ACL",source,acl,aliceAuth).statusCode()).isEqualTo(200);
+    String originalToken=token(page(source,""));
+    assertThat(sendAs("COPY",source,"",aliceAuth,"Destination",base+source+"inside/")
+        .body()).contains("addressbook-collection-location-ok");
+    assertThat(sendAs("COPY",source,"",aliceAuth,"Destination",base+target,"Depth","0")
+        .statusCode()).isEqualTo(201);
+    assertThat(sendAs("PROPFIND",target,"",aliceAuth,"Depth","1").body()).contains("kept").doesNotContain("a.vcf");
+    assertThat(sendAs("COPY",source,"",aliceAuth,"Destination",base+target,"Overwrite","F")
+        .statusCode()).isEqualTo(412);
+    assertThat(sendAs("COPY",source,"",aliceAuth,"Destination",base+target).statusCode()).isEqualTo(204);
+    assertThat(sendAs("GET",target+"a.vcf","",aliceAuth).body()).isEqualTo(bytes);
+    assertThat(sendAs("PROPFIND",target+"a.vcf","",aliceAuth,"Depth","0").body()).contains("kept");
+    assertThat(sendAs("GET",target+"a.vcf","",bobAuth).statusCode()).isEqualTo(404);
+    var snapshot=page(target,"");
+    assertThat(snapshot).contains("a.vcf");
+    assertThat(token(snapshot)).isNotEqualTo(originalToken);
+    assertThat(sendAs("MOVE",source,"",aliceAuth,"Destination",base+renamed,"Depth","0")
+        .statusCode()).isEqualTo(400);
+    assertThat(sendAs("MOVE",source,"",aliceAuth,"Destination",base+renamed).statusCode()).isEqualTo(201);
+    assertThat(sendAs("GET",source+"a.vcf","",aliceAuth).statusCode()).isEqualTo(404);
+    assertThat(sendAs("GET",renamed+"a.vcf","",bobAuth).body()).isEqualTo(bytes);
+    assertThat(token(page(renamed,""))).isEqualTo(originalToken);
+    assertThat(sendAs("DELETE",renamed,"",aliceAuth).statusCode()).isEqualTo(204);
+    assertThat(sendAs("GET",target+"a.vcf","",aliceAuth).body()).isEqualTo(bytes);
+  }
+
+  @Test
+  void concurrentUidAndValidatorWritersCommitOnceAndRejectionsPreserveTheSnapshot() throws Exception {
+    String book=home+"writers/";
+    createBook(book);
+    String value=contact(UUID.randomUUID().toString());
+    try (var executor=java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+      var first=executor.submit(()->sendAs("PUT",book+"a",value,aliceAuth));
+      var second=executor.submit(()->sendAs("PUT",book+"b",value,aliceAuth));
+      var results=List.of(first.get(),second.get());
+      assertThat(List.of(first.get().statusCode(),second.get().statusCode())).containsExactlyInAnyOrder(201,403);
+      assertThat(results.stream().filter(r->r.statusCode()==403).findFirst().orElseThrow().body())
+          .contains("no-uid-conflict");
+      String member=book+(results.getFirst().statusCode()==201?"a":"b");
+      var tag=sendAs("GET",member,"",aliceAuth).headers().firstValue("ETag").orElseThrow();
+      var edit=executor.submit(()->sendAs("PUT",member,value.replace("Test","A"),aliceAuth,"If-Match",tag));
+      var competing=executor.submit(()->sendAs("PUT",member,value.replace("Test","B"),aliceAuth,"If-Match",tag));
+      assertThat(List.of(edit.get().statusCode(),competing.get().statusCode())).containsExactlyInAnyOrder(204,412);
+      var winner=sendAs("GET",member,"",aliceAuth);
+      assertThat(winner.body()).isIn(value.replace("Test","A"),value.replace("Test","B"));
+      String before=page(book,"");
+      var excessive=sendAs("PUT",member,"x".repeat(1048577),aliceAuth);
+      assertThat(excessive.statusCode()).isEqualTo(403);
+      assertThat(excessive.body()).contains("max-resource-size");
+      assertThat(sendAs("PUT",member,value+value,aliceAuth).body()).contains("valid-address-data");
+      assertThat(sendAs("PUT",member,value,aliceAuth,"Content-Type","text/plain").body())
+          .contains("supported-address-data");
+      assertThat(page(book,"")).isEqualTo(before);
+      assertThat(sendAs("GET",member,"",aliceAuth).body()).isEqualTo(winner.body());
+      assertThat(jdbc.queryForObject("""
+          SELECT count(*) FROM public.contact_changes c JOIN public.address_books b ON b.id=c.book_id
+          WHERE b.owner_id=?
+          """,Integer.class,alice)).isEqualTo(2);
+      assertThat(jdbc.queryForObject("""
+          SELECT v.value FROM public.contact_values v JOIN public.address_objects o ON v.card_id=o.id
+          JOIN public.address_books b ON o.book_id=b.id WHERE b.owner_id=? AND v.property='FN'
+          """,String.class,alice)).isEqualTo(edit.get().statusCode()==204?"A":"B");
+    }
+  }
 }

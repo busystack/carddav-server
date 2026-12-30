@@ -50,6 +50,13 @@ occupies each member. Submitted vCard 3.0 and 4.0 bytes are retained independent
 of the field index. Reports and GET are bounded separately. Owners can share
 books with local accounts and groups as described below. The implementation is under qualification.
 
+Copy an address book to a direct child of your home with COPY. Depth 0
+copies the book and properties without contacts. The default recursive
+copy preserves current objects, properties and indexed values with a new
+sync history and a private owner ACL. MOVE renames an owned book in its
+home and retains grants and change history. Use Overwrite F to protect an
+existing destination. Nested address books are rejected.
+
 ## Offline backup and isolated restoration
 
 Keep this bundle with its checksums. After extracting an Actions ZIP, set
