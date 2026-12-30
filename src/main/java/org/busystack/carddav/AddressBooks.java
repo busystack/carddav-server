@@ -80,6 +80,8 @@ class AddressBooks {
     }
     response.setStatus(result.status());
     if (request.getMethod().equals("OPTIONS") || result.status()==405) response.setHeader("Allow",ALLOW);
+    if(request.getMethod().equals("OPTIONS"))
+      response.setHeader("DAV","1, addressbook, extended-mkcol, sync-collection");
     if (request.getMethod().equals("GET")||request.getMethod().equals("HEAD"))response.setHeader("Vary","Accept");
     if (result.type()!=null) response.setContentType(result.type());
     if (result.etag()!=null) response.setHeader("ETag",result.etag());
@@ -158,19 +160,12 @@ class AddressBooks {
     if (method.equals("MKCOL")) {
       if (!rows.isEmpty()) throw new DavException(405,d("resource-must-be-null"));
       HttpConditions.write(r).check(null);
-      Element root=parse(body);
-      if (!is(root,DAV,"mkcol")) throw new DavException(400,null);
-      var prop=required(required(root,DAV,"set"),DAV,"prop");
-      var type=required(prop,DAV,"resourcetype");
-      if (child(type,DAV,"collection")==null || child(type,NS,"addressbook")==null)
-        throw new DavException(403,d("valid-resourcetype"));
-      var dead=new LinkedHashMap<QName,byte[]>();
-      for(var item:children(prop)){
-        if(is(item,DAV,"displayname")||is(item,DAV,"resourcetype"))continue;
-        if(protectedName(name(item),false))throw new DavException(403,d("cannot-modify-protected-property"));
-        if(dead.put(name(item),propertyBytes(item))!=null)throw new DavException(400,null);
-      }
-      Element display=child(prop,DAV,"displayname");
+      var mkcol=ExtendedMkcol.read(body,r.getContentType(),Set.of(d("collection"),card("addressbook")),
+          key->protectedName(key,false));
+      if(mkcol.failure()!=null)return new Reply(403,mkcol.failure());
+      var dead=new LinkedHashMap<>(mkcol.values());
+      var displayBytes=dead.remove(d("displayname"));
+      var display=displayBytes==null?null:parse(displayBytes);
       if(db.update("INSERT INTO public.address_books(owner_id,name,display_name,dead) VALUES (?,?,?,?) ON CONFLICT DO NOTHING",
           owner,name,display==null?name:scalarText(display),PropertyUpdate.encode(dead))!=1) throw new DavException(405,d("resource-must-be-null"));
       return new Reply(201);

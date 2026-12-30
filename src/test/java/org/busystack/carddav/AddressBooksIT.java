@@ -110,7 +110,7 @@ class AddressBooksIT {
     String namespaces=" xmlns:D='DAV:' xmlns:C='urn:ietf:params:xml:ns:carddav'>";
     String create="<D:mkcol"+namespaces+"<D:set><D:prop><D:resourcetype><D:collection/><C:addressbook/>"
         +"</D:resourcetype></D:prop></D:set></D:mkcol>";
-    assertThat(sendAs("MKCOL",book,create,aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("MKCOL",book,create,aliceAuth,"Content-Type","application/xml").statusCode()).isEqualTo(201);
     var original="BEGIN:VCARD\r\nVERSION:4.0\r\nUID:urn:uuid:"+UUID.randomUUID()+
         "\r\nFN:Åsa 雪\r\nitem1.EMAIL;TYPE=work:asa@example.org\r\nX-KEPT:one\r\n two\r\nEND:VCARD\r\n";
     var made=sendAs("PUT",member,original,aliceAuth,"If-None-Match","*","Content-Type","text/vcard");
@@ -141,7 +141,7 @@ class AddressBooksIT {
     var create="<D:mkcol xmlns:D='DAV:' xmlns:C='urn:ietf:params:xml:ns:carddav'>"
         +"<D:set><D:prop><D:resourcetype><D:collection/><C:addressbook/>"
         +"</D:resourcetype></D:prop></D:set></D:mkcol>";
-    assertThat(sendAs("MKCOL",book,create,aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("MKCOL",book,create,aliceAuth,"Content-Type","application/xml").statusCode()).isEqualTo(201);
   }
 
   @Test
@@ -256,7 +256,7 @@ class AddressBooksIT {
     String book=home+"shared/";
     String mk="<mkcol xmlns='DAV:'><set><prop><resourcetype><collection/>"
         +"<addressbook xmlns='urn:ietf:params:xml:ns:carddav'/></resourcetype></prop></set></mkcol>";
-    assertThat(sendAs("MKCOL",book,mk,aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("MKCOL",book,mk,aliceAuth,"Content-Type","application/xml").statusCode()).isEqualTo(201);
     String card="BEGIN:VCARD\r\nVERSION:4.0\r\nUID:one\r\nFN:Alice\r\nEND:VCARD\r\n";
     String file=book+"a.vcf";
     assertThat(sendAs("PUT",file,card,aliceAuth).statusCode()).isEqualTo(201);
@@ -295,5 +295,24 @@ class AddressBooksIT {
     assertThat(sendAs("REPORT",book,continuation,bobAuth).body()).contains("valid-sync-token");
     assertThat(sendAs("ACL",book,"<acl xmlns='DAV:'/>",aliceAuth).statusCode()).isEqualTo(200);
     assertThat(sendAs("GET",file,"",bobAuth).statusCode()).isEqualTo(404);
+  }
+
+  @Test
+  void extendedCollectionCreationCommitsAllPropertiesOrNone() throws Exception {
+    String path=home+"ordered/";
+    String create="<mkcol xmlns='DAV:' xmlns:p='urn:example'><set><prop><resourcetype><collection/>"
+        +"<addressbook xmlns='urn:ietf:params:xml:ns:carddav'/></resourcetype>"
+        +"<displayname>First</displayname></prop></set><set><prop><displayname>Second</displayname>"
+        +"<p:note>Keep me</p:note></prop></set></mkcol>";
+    var rejected=sendAs("MKCOL",path,create.replace("<p:note>","<getetag/><p:note>"),
+        aliceAuth,"Content-Type","application/xml");
+    assertThat(rejected.statusCode()).isEqualTo(403);
+    assertThat(rejected.body()).contains("mkcol-response","424 Failed Dependency","cannot-modify-protected-property");
+    assertThat(sendAs("PROPFIND",path,"",aliceAuth,"Depth","0").statusCode()).isEqualTo(404);
+    assertThat(sendAs("MKCOL",path,create,aliceAuth,"Content-Type","application/xml").statusCode()).isEqualTo(201);
+    assertThat(sendAs("PROPFIND",path,"",aliceAuth,"Depth","0").body())
+        .contains("Second","Keep me").doesNotContain("First");
+    assertThat(sendAs("OPTIONS",path,"",aliceAuth).headers().firstValue("DAV").orElseThrow())
+        .contains("extended-mkcol");
   }
 }
