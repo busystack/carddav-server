@@ -29,15 +29,61 @@ final class ContactQuery {
     return version;
   }
 
+  static String negotiate(List<String> headers,String stored){
+    if(headers.isEmpty())return stored;
+    try{
+      var ranges=org.springframework.http.MediaType.parseMediaTypes(headers);
+      double best=0;
+      String selected=null;
+      for(String version:List.of(stored,stored.equals("4.0")?"3.0":"4.0")){
+        int specificity=-1;
+        double quality=0;
+        for(var range:ranges){
+          if(!range.includes(new org.springframework.http.MediaType("text","vcard")))continue;
+          String requested=range.getParameter("version");
+          if(requested!=null&&!version.equals(requested.replace("\"","")))continue;
+          var charset=range.getCharset();
+          if(charset!=null&&!charset.equals(StandardCharsets.UTF_8))continue;
+          int score=(range.isWildcardType()?0:range.isWildcardSubtype()?4:8)
+              +(requested==null?0:2)+(charset==null?0:1);
+          if(score>specificity||score==specificity&&range.getQualityValue()>quality){
+            specificity=score;
+            quality=range.getQualityValue();
+          }
+        }
+        if(quality>best){best=quality;selected=version;}
+      }
+      if(selected==null)throw new DavException(406,null);
+      return selected;
+    }catch(IllegalArgumentException malformed){throw new DavException(400,null);}
+  }
+
+  static byte[] convert(byte[] content,String version){
+    try{
+      var model=Ezvcard.parse(new String(content,StandardCharsets.UTF_8)).first();
+      if(version.equals("3.0")&&model.getStructuredName()==null)
+        model.setStructuredName(new ezvcard.property.StructuredName());
+      var rendered=Ezvcard.write(model).prodId(false).version(version.equals("3.0")?
+          VCardVersion.V3_0:VCardVersion.V4_0).go().getBytes(StandardCharsets.UTF_8);
+      var result=Contact.parse(rendered);
+      if(!result.version().equals(version)||!result.uid().equals(model.getUid().getValue()))
+        throw new IllegalArgumentException("Conversion lost identity");
+      return rendered;
+    }catch(IllegalArgumentException|DavException invalid){
+      throw new DavException(403,card("supported-address-data"));
+    }
+  }
+
+  static String tag(byte[] bytes){
+    try{
+      return "\""+HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes))+"\"";
+    }catch(java.security.NoSuchAlgorithmException unavailable){throw new IllegalStateException(unavailable);}
+  }
+
   static String render(Element selection,byte[] content,String version) {
     String original=new String(content,StandardCharsets.UTF_8);
     String requested=version(selection);
-    if(!requested.equals(version)){
-      var model=Ezvcard.parse(original).first();
-      original=Ezvcard.write(model).prodId(false).version(requested.equals("3.0")?
-          VCardVersion.V3_0:VCardVersion.V4_0).go();
-      if(original==null||original.isBlank())throw new DavException(403,card("supported-address-data"));
-    }
+    if(!requested.equals(version))original=new String(convert(content,requested),StandardCharsets.UTF_8);
     var wanted=children(selection,NS,"prop");
     if(wanted.isEmpty())return original;
     var result=new StringBuilder("BEGIN:VCARD\r\n");
@@ -52,6 +98,27 @@ final class ContactQuery {
       }
     }
     return result.append("END:VCARD\r\n").toString();
+  }
+
+  // Validate even filters that happen to have no candidate fields in this collection.
+  static void validate(Element filter){
+    combine(filter,List.of());
+    for(var prop:children(filter)){
+      if(!is(prop,NS,"prop-filter")||prop.getAttribute("name").isBlank())throw invalid();
+      combine(prop,List.of());
+      for(var item:children(prop)){
+        if(is(item,NS,"text-match"))textMatch(item,"");
+        else if(is(item,NS,"is-not-defined")){
+          if(children(prop).size()!=1||!children(item).isEmpty())throw invalid();
+        }else if(is(item,NS,"param-filter")){
+          if(item.getAttribute("name").isBlank()||children(item).size()>1)throw invalid();
+          for(var parameter:children(item)){
+            if(is(parameter,NS,"text-match"))textMatch(parameter,"");
+            else if(!is(parameter,NS,"is-not-defined")||!children(parameter).isEmpty())throw invalid();
+          }
+        }else throw invalid();
+      }
+    }
   }
 
   static boolean matches(Element filter,Contact contact){

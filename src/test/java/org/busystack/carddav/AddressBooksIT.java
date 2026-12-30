@@ -201,4 +201,29 @@ class AddressBooksIT {
     assertThat(last).contains("c.vcf").doesNotContain("507 Insufficient Storage");
     assertThat(page(book,token(last))).contains("b.vcf","404 Not Found");
   }
+  @Test
+  void negotiatedRepresentationsAndOrderedPropertyChangesPreserveTheSource()throws Exception{
+    String book=home+"negotiation/",member=book+"person.vcf";
+    createBook(book);
+    String original=contact(UUID.randomUUID().toString()).replace("FN:Test","FN:Test\\, Example\r\nN:Example;Test;;;");
+    var created=sendAs("PUT",member,original,aliceAuth);
+    var tag=created.headers().firstValue("ETag").orElseThrow();
+    var v3=sendAs("GET",member,"",aliceAuth,"Accept","text/vcard;version=3.0");
+    assertThat(v3.statusCode()).isEqualTo(200);
+    assertThat(v3.body()).contains("VERSION:3.0");
+    String otherTag=v3.headers().firstValue("ETag").orElseThrow();
+    assertThat(otherTag).isNotEqualTo(tag);
+    assertThat(sendAs("GET",member,"",aliceAuth,"If-None-Match",otherTag,"Accept","text/vcard;version=3.0")
+        .statusCode()).isEqualTo(304);
+    assertThat(sendAs("GET",member,"",aliceAuth,"Accept","application/json").statusCode()).isEqualTo(406);
+    var patch="<propertyupdate xmlns='DAV:' xmlns:x='urn:notes' xml:lang='en'><set><prop>"
+        +"<x:label>one<x:em/>two</x:label></prop></set></propertyupdate>";
+    assertThat(sendAs("PROPPATCH",member,patch,aliceAuth).body()).contains("200 OK");
+    assertThat(sendAs("PROPPATCH",member,patch.replace("one","bad").replace("</prop>","<getetag/></prop>"),
+        aliceAuth).body()).contains("403 Forbidden","424 Failed Dependency");
+    var prop=sendAs("PROPFIND",member,"",aliceAuth,"Depth","0");
+    assertThat(prop.body()).contains("xml:lang","one","two").doesNotContain("bad<");
+    assertThat(sendAs("GET",member,"",aliceAuth).body()).isEqualTo(original);
+    assertThat(sendAs("GET",member,"",aliceAuth).headers().firstValue("ETag")).hasValue(tag);
+  }
 }

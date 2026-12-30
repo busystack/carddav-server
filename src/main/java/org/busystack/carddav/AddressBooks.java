@@ -29,7 +29,7 @@ class AddressBooks {
   private final DeploymentProperties deployment;
   private final JdbcTemplate db;
   private final TransactionTemplate transactions;
-  private static final String ALLOW="OPTIONS, GET, HEAD, PUT, DELETE, COPY, MOVE, PROPFIND, MKCOL, REPORT";
+  private static final String ALLOW="OPTIONS, GET, HEAD, PUT, DELETE, COPY, MOVE, PROPFIND, PROPPATCH, MKCOL, REPORT";
 
   AddressBooks(DeploymentProperties deployment, JdbcTemplate db, TransactionTemplate transactions) {
     this.deployment=deployment;
@@ -37,10 +37,10 @@ class AddressBooks {
     this.transactions=transactions;
   }
 
-  record Book(UUID id, String name, String display, long revision) {
+  record Book(UUID id, String name, String display, long revision, byte[] dead) {
     String token() { return "urn:busystack:carddav:"+id+":"+revision; }
   }
-  record Entry(UUID id, String name, byte[] content, String version, String etag, Instant modified) {}
+  record Entry(UUID id, String name, byte[] content, String version, String etag, Instant modified, byte[] dead) {}
   record Reply(int status, byte[] body, String type, String etag) {
     Reply(int status) { this(status,new byte[0],null,null); }
     Reply(int status, Element element) { this(status,bytes(element.getOwnerDocument()),"application/xml;charset=UTF-8",null); }
@@ -73,6 +73,7 @@ class AddressBooks {
     }
     response.setStatus(result.status());
     if (request.getMethod().equals("OPTIONS") || result.status()==405) response.setHeader("Allow",ALLOW);
+    if (request.getMethod().equals("GET")||request.getMethod().equals("HEAD"))response.setHeader("Vary","Accept");
     if (result.type()!=null) response.setContentType(result.type());
     if (result.etag()!=null) response.setHeader("ETag",result.etag());
     if (result.status()!=204 && result.status()!=304) {
@@ -99,11 +100,11 @@ class AddressBooks {
   private String url(UUID owner,Book book) {return home(owner)+DavUris.encode(book.name())+"/";}
 
   private Book book(ResultSet rs,int row) throws SQLException {
-    return new Book(rs.getObject("id",UUID.class),rs.getString("name"),rs.getString("display_name"),rs.getLong("revision"));
+    return new Book(rs.getObject("id",UUID.class),rs.getString("name"),rs.getString("display_name"),rs.getLong("revision"),rs.getBytes("dead"));
   }
   private Entry entry(ResultSet rs,int row) throws SQLException {
     return new Entry(rs.getObject("id",UUID.class),rs.getString("name"),rs.getBytes("content"),
-        rs.getString("version"),rs.getString("etag"),rs.getTimestamp("modified_at").toInstant());
+        rs.getString("version"),rs.getString("etag"),rs.getTimestamp("modified_at").toInstant(),rs.getBytes("dead"));
   }
   private Entry find(UUID book,String name) {
     var result=db.query("SELECT * FROM public.address_objects WHERE book_id=? AND name=?",this::entry,book,name);
@@ -138,12 +139,15 @@ class AddressBooks {
       var type=required(prop,DAV,"resourcetype");
       if (child(type,DAV,"collection")==null || child(type,NS,"addressbook")==null)
         throw new DavException(403,d("valid-resourcetype"));
-      for(var item:children(prop))
-        if (!is(item,DAV,"displayname") && !is(item,DAV,"resourcetype"))
-          throw new DavException(403,d("cannot-modify-protected-property"));
+      var dead=new LinkedHashMap<QName,byte[]>();
+      for(var item:children(prop)){
+        if(is(item,DAV,"displayname")||is(item,DAV,"resourcetype"))continue;
+        if(protectedName(name(item),false))throw new DavException(403,d("cannot-modify-protected-property"));
+        if(dead.put(name(item),propertyBytes(item))!=null)throw new DavException(400,null);
+      }
       Element display=child(prop,DAV,"displayname");
-      if(db.update("INSERT INTO public.address_books(owner_id,name,display_name) VALUES (?,?,?) ON CONFLICT DO NOTHING",
-          owner,name,display==null?name:scalarText(display))!=1) throw new DavException(405,d("resource-must-be-null"));
+      if(db.update("INSERT INTO public.address_books(owner_id,name,display_name,dead) VALUES (?,?,?,?) ON CONFLICT DO NOTHING",
+          owner,name,display==null?name:scalarText(display),PropertyUpdate.encode(dead))!=1) throw new DavException(405,d("resource-must-be-null"));
       return new Reply(201);
     }
     if(rows.isEmpty()) throw new DavException(404,null);
@@ -174,9 +178,21 @@ class AddressBooks {
         throw new DavException(400,null);
       return report(owner,book,existing,query);
     }
-    if(transfer||method.equals("DELETE")||method.equals("PUT"))
+    if(transfer||method.equals("DELETE")||method.equals("PUT")||method.equals("PROPPATCH"))
       HttpConditions.write(r).check(existing==null?null:existing.etag(),!member||existing!=null,
           existing==null?null:existing.modified());
+    if(method.equals("PROPPATCH")){
+      var update=PropertyUpdate.parseRequest(parse(body),key->protectedName(key,member));
+      if(update.accepted()){
+        var saved=PropertyUpdate.encode(update.apply(PropertyUpdate.decode(member?existing.dead():book.dead())));
+        if(member){
+          db.update("UPDATE public.address_objects SET dead=? WHERE id=?",saved,existing.id());
+          change(book,existing.name(),existing.content(),existing.version(),existing.etag());
+        }else db.update("UPDATE public.address_books SET dead=? WHERE id=?",saved,book.id());
+      }
+      return new Reply(207,update.response(url(owner,book)+(member?DavUris.encode(existing.name()):"")),
+          "application/xml;charset=UTF-8",null);
+    }
     if(transfer){
       var target=locked.stream().filter(b->b.name().equals(destination.get(2))).findFirst()
           .orElseThrow(()->new DavException(409,null));
@@ -188,7 +204,7 @@ class AddressBooks {
         db.update("DELETE FROM public.address_objects WHERE id=?",existing.id());
         change(book,existing.name(),null,null,null);
       }
-      return put(owner,target,destination.getLast(),previous,existing.content());
+      return put(owner,target,destination.getLast(),previous,existing.content(),existing.dead());
     }
     if(method.equals("DELETE")){
       if(member){
@@ -201,12 +217,19 @@ class AddressBooks {
     if(method.equals("PUT")) {
       if(r.getContentType()!=null&&!r.getContentType().split(";",2)[0].trim().equalsIgnoreCase("text/vcard"))
         throw new DavException(403,card("supported-address-data"));
-      return put(owner,book,path.getLast(),existing,body);
+      return put(owner,book,path.getLast(),existing,body,existing==null?null:existing.dead());
     }
     if(method.equals("GET")||method.equals("HEAD")){
-      if(HttpConditions.notModified(r,existing.etag(),HttpDateValues.seconds(existing.modified())))
-        return new Reply(304,new byte[0],null,existing.etag());
-      return new Reply(200,existing.content(),"text/vcard;charset=UTF-8;version="+existing.version(),existing.etag());
+      String version=ContactQuery.negotiate(Collections.list(r.getHeaders("Accept")),existing.version());
+      byte[] content=existing.content();
+      String tag=existing.etag();
+      if(!version.equals(existing.version())){
+        content=ContactQuery.convert(content,version);
+        tag=ContactQuery.tag(content);
+      }
+      if(HttpConditions.notModified(r,tag,HttpDateValues.seconds(existing.modified())))
+        return new Reply(304,new byte[0],null,tag);
+      return new Reply(200,content,"text/vcard;charset=UTF-8;version="+version,tag);
     }
     throw new DavException(405,null);
   }
@@ -227,7 +250,13 @@ class AddressBooks {
     return target;
   }
 
-  private Reply put(UUID owner,Book book,String name,Entry existing,byte[] bytes){
+  private static boolean protectedName(QName key,boolean member){
+    if(key.equals(d("displayname")))return false;
+    if(!member&&key.equals(card("addressbook-description")))return false;
+    return DAV.equals(key.getNamespaceURI())||NS.equals(key.getNamespaceURI());
+  }
+
+  private Reply put(UUID owner,Book book,String name,Entry existing,byte[] bytes,byte[] dead){
     var card=Contact.parse(bytes);
     var collisions=db.queryForList("SELECT name FROM public.address_objects WHERE book_id=? AND ((uid=? AND name<>?) OR (name=? AND uid<>?))",
         String.class,book.id(),card.uid(),name,name,card.uid());
@@ -239,6 +268,7 @@ class AddressBooks {
         id,book.id(),name,card.uid(),bytes,card.version(),tag);
     else db.update("UPDATE public.address_objects SET content=?,version=?,etag=?,modified_at=clock_timestamp() WHERE id=?",
         bytes,card.version(),tag,id);
+    db.update("UPDATE public.address_objects SET dead=? WHERE id=?",dead,id);
     db.update("DELETE FROM public.contact_values WHERE card_id=?",id);
     List<Object[]> indexed=new ArrayList<>();
     for (var field:card.fields()) indexed.add(new Object[]{id,indexed.size(),field.name(),field.value()});
@@ -250,9 +280,10 @@ class AddressBooks {
   private void change(Book book,String name,byte[] body,String version,String etag){
     Long revision=db.queryForObject("UPDATE public.address_books SET revision=revision+1 WHERE id=? RETURNING revision",Long.class,book.id());
     db.update("""
-        INSERT INTO public.contact_changes(book_id,revision,name,content,version,etag,modified_at)
-        VALUES (?,?,?,?,?,?,(SELECT modified_at FROM public.address_objects WHERE book_id=? AND name=?))
-        """,book.id(),revision,name,body,version,etag,book.id(),name);
+        INSERT INTO public.contact_changes(book_id,revision,name,content,version,etag,modified_at,dead)
+        VALUES (?,?,?,?,?,?,(SELECT modified_at FROM public.address_objects WHERE book_id=? AND name=?),
+            (SELECT dead FROM public.address_objects WHERE book_id=? AND name=?))
+        """,book.id(),revision,name,body,version,etag,book.id(),name,book.id(),name);
   }
 
   private Reply properties(HttpServletRequest req,byte[] body,UUID owner,List<String> path,Book book,Entry entry){
@@ -285,6 +316,8 @@ class AddressBooks {
     text(response,d("href"),href);
     boolean principal=href.equals(principal(owner));
     Set<QName> supported=new LinkedHashSet<>(List.of(d("resourcetype"),d("displayname"),d("current-user-principal"),d("owner")));
+    var dead=PropertyUpdate.decode(item!=null?item.dead():book!=null?book.dead():null);
+    supported.addAll(dead.keySet());
     if(principal)supported.addAll(List.of(d("principal-URL"),card("addressbook-home-set")));
     if(book!=null)supported.add(d("supported-report-set"));
     if(item!=null) {
@@ -299,7 +332,7 @@ class AddressBooks {
     else if(names)requested.addAll(supported);
     else {
       for(var key:supported)
-        if(DAV.equals(key.getNamespaceURI())&&!List.of("owner","current-user-principal","sync-token","supported-report-set").contains(key.getLocalPart()))requested.add(key);
+        if((dead.containsKey(key)&&!NS.equals(key.getNamespaceURI()))||DAV.equals(key.getNamespaceURI())&&!List.of("owner","current-user-principal","sync-token","supported-report-set").contains(key.getLocalPart()))requested.add(key);
       var include=request==null?null:child(request,DAV,"include");
       if(include!=null)for(var prop:children(include))requested.add(name(prop));
     }
@@ -309,6 +342,7 @@ class AddressBooks {
       var stat=add(response,d("propstat"));var props=add(stat,d("prop"));
       for(var key:keys){
         if(!found||names){add(props,key);continue;}
+        if(dead.containsKey(key)){appendCopy(props,parse(dead.get(key)));continue;}
         switch(key.getLocalPart()){
           case "resourcetype" -> {
             var type=add(props,key);
@@ -378,6 +412,7 @@ class AddressBooks {
       }
     } else if(is(request,NS,"addressbook-query")) {
       var filter=required(request,NS,"filter");
+      ContactQuery.validate(filter);
       var limit=child(request,NS,"limit");
       int maximum=limit==null?1000:ContactQuery.limit(required(limit,NS,"nresults"));
       var count=new int[]{0};
@@ -439,7 +474,7 @@ class AddressBooks {
         """,String.class,book.id(),window.after(),window.through(),window.lastKey(),window.initial(),limit+1);
     for(var name:names.subList(0,Math.min(names.size(),limit))){
       var item=db.queryForObject("""
-          SELECT book_id AS id,name,content,etag,version,modified_at FROM public.contact_changes
+          SELECT book_id AS id,name,content,etag,version,modified_at,dead FROM public.contact_changes
           WHERE book_id=? AND revision<=? AND name=? ORDER BY revision DESC LIMIT 1
           """,(rs,n)->rs.getString("etag")==null?null:entry(rs,n),book.id(),window.through(),name);
       if(item==null)missing(root,base+DavUris.encode(name));
