@@ -44,3 +44,32 @@ Use extended MKCOL at `/dav/addressbooks/{account UUID}/{book}/`. One vCard
 occupies each member. Submitted vCard 3.0 and 4.0 bytes are retained independently
 of the field index. Reports and GET are bounded separately. The current owner
 profile has no cross-account grants. The implementation is under qualification.
+
+## Offline backup and isolated restoration
+
+Keep this bundle with its checksums. After extracting an Actions ZIP, set
+`chmod 0755 scripts/init-db.sh`. Stop every application process and job,
+including other hosts. Leave the private database running. In the deployment
+directory run `bash scripts/backup.sh /private/backup` with a new path.
+Protect the archive, checksums, configuration and original secrets
+together. Resume the source with `docker compose up -d --wait`.
+
+
+Restore trusted backups only. Create an isolated project with fresh volumes,
+the same image and configuration, and a separate loopback port. Keep the
+application stopped. Run `docker compose up -d --wait database`, then
+`bash scripts/restore.sh /private/backup`. Any error requires investigation
+before startup. Never retry on a partially populated target. Restore rotates
+epochs, disables accounts and removes previous browser sessions, passkeys,
+DAV credentials and authorizations. Normal restart retains them. Verify the
+identity of each operator before running offline recovery. For a local user
+mount a private replacement password file and run
+
+```sh
+docker compose run --rm -v /private/password:/run/recovery:ro initialization \
+  --spring.main.web-application-type=none --busystack.recover-account=true \
+  --busystack.recovery-username=alice --busystack.recovery-password-file=/run/recovery
+```
+
+Re-enroll passkeys and issue new application credentials. Keep externally
+managed accounts disabled until their identity binding has been reverified.
