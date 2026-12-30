@@ -367,6 +367,10 @@ class AddressBooksIT {
     assertThat(sendAs("REPORT",book,query.replace("<C:text-match>a","<C:text-match collation='i;ascii-casemap'>a"),
         aliceAuth,"Depth","1").body()).doesNotContain("extended.vcf");
     assertThat(sendAs("REPORT",member,query,aliceAuth,"Depth","0").body()).contains("extended.vcf");
+    assertThat(sendAs("REPORT",member,query.replace("<C:text-match>a","<C:text-match collation='default'>a"),
+        aliceAuth,"Depth","0").body()).contains("extended.vcf");
+    assertThat(sendAs("REPORT",member,query.replace("<C:text-match>a","<C:text-match collation='i;*'>a"),
+        aliceAuth,"Depth","0").body()).contains("supported-collation");
     assertThat(sendAs("REPORT",book,query,aliceAuth,"Depth","0").body()).doesNotContain("extended.vcf");
     assertThat(sendAs("REPORT",book,query,aliceAuth).statusCode()).isEqualTo(400);
     String multi="<C:addressbook-multiget"+ns+props+"<D:href>/team/dav"+member+"</D:href>"
@@ -374,6 +378,10 @@ class AddressBooksIT {
     assertThat(sendAs("REPORT",book,multi,aliceAuth,"Depth","1").statusCode()).isEqualTo(400);
     assertThat(sendAs("REPORT",book,multi,aliceAuth,"Depth","0").body())
         .contains("personal@example.org","absent.vcf","404 Not Found").doesNotContain("work@example.org");
+    var mixed=sendAs("REPORT",book,multi.replace("/team/dav"+book+"absent.vcf",
+        "https://other.invalid/team/dav/outside.vcf"),aliceAuth,"Depth","0");
+    assertThat(mixed.statusCode()).isEqualTo(207);
+    assertThat(mixed.body()).contains("personal@example.org","outside.vcf","404 Not Found");
     assertThat(sendAs("GET",member,"",aliceAuth).body()).isEqualTo(raw);
   }
 
@@ -385,15 +393,23 @@ class AddressBooksIT {
       assertThat(sendAs("PUT",book+name+".vcf",contact(UUID.randomUUID().toString()),aliceAuth).statusCode())
           .isEqualTo(201);
     String ns=" xmlns:D='DAV:' xmlns:C='urn:ietf:params:xml:ns:carddav'>";
-    String names="<D:propfind"+ns+"<D:prop><D:supported-report-set/><C:address-data/></D:prop></D:propfind>";
+    String names="<D:propfind"+ns+"<D:prop><D:supported-report-set/><C:supported-collation-set/><C:address-data/></D:prop></D:propfind>";
     for (String resource : List.of(book,member)) {
       assertThat(sendAs("PROPFIND",resource,names,aliceAuth,"Depth","0").body())
-          .contains("addressbook-multiget","addressbook-query","expand-property","404 Not Found");
+          .contains("addressbook-multiget","addressbook-query","expand-property","404 Not Found",
+              "i;ascii-casemap","i;unicode-casemap");
+      var protectedSet="<D:propertyupdate"+ns+"<D:remove><D:prop><C:supported-collation-set/>"
+          +"</D:prop></D:remove></D:propertyupdate>";
+      assertThat(sendAs("PROPPATCH",resource,protectedSet,aliceAuth).body()).contains("cannot-modify-protected-property");
       assertThat(sendAs("PROPFIND",resource,"",aliceAuth,"Depth","0").body())
           .doesNotContain("supported-report-set","address-data","supported-collation-set","max-resource-size");
     }
     String query="<C:addressbook-query"+ns+"<D:prop><D:getetag/></D:prop><C:filter/>"
         +"<C:limit><C:nresults>1</C:nresults></C:limit></C:addressbook-query>";
+    var namesOnly=sendAs("REPORT",member,query.replace("<D:prop><D:getetag/></D:prop>","<D:propname/>"),
+        aliceAuth,"Depth","0");
+    assertThat(namesOnly.statusCode()).isEqualTo(207);
+    assertThat(namesOnly.body()).contains("supported-collation-set").doesNotContain("address-data");
     assertThat(sendAs("REPORT",book,query,aliceAuth,"Depth","infinity").body())
         .contains("a.vcf","507 Insufficient Storage","number-of-matches-within-limits").doesNotContain("b.vcf");
     assertThat(sendAs("REPORT",book,query.replace("<D:getetag/>","<C:address-data version='9.0'/>"),
@@ -539,5 +555,39 @@ class AddressBooksIT {
     assertThat(preserved.body()).isEqualTo(card);
     assertThat(preserved.headers().firstValue("ETag")).isEqualTo(created.headers().firstValue("ETag"));
     assertThat(token(page(book,watermark))).isEqualTo(watermark);
+  }
+
+  @Test
+  void collectionMetadataAndDiscoverySurviveCopiesAndRenames() throws Exception {
+    String book=home+"directory/", copy=home+"directory-copy/", renamed=home+"directory-renamed/";
+    String base="https://calendar.example/team/dav";
+    String ns=" xmlns='DAV:' xmlns:c='urn:ietf:params:xml:ns:carddav'>";
+    String description="<c:addressbook-description xml:lang='fr'>Équipe &amp; amis</c:addressbook-description>";
+    String create="<mkcol"+ns+"<set><prop><resourcetype><collection/><c:addressbook/></resourcetype>"
+        +description+"</prop></set></mkcol>";
+    assertThat(sendAs("MKCOL",book,create,aliceAuth,"Content-Type","application/xml").statusCode()).isEqualTo(201);
+    assertThat(sendAs("MKCOL",book+"nested/",create,aliceAuth,"Content-Type","application/xml")
+        .body()).contains("addressbook-collection-location-ok");
+    String propfind="<propfind"+ns+"<prop><resourcetype/><c:addressbook-description/>"
+        +"<c:supported-address-data/><c:max-resource-size/><c:supported-collation-set/></prop></propfind>";
+    for(String property:List.of("supported-address-data","max-resource-size","supported-collation-set")){
+      var patch="<propertyupdate"+ns+"<set><prop><c:addressbook-description>Invalid</c:addressbook-description>"
+          +"</prop></set><remove><prop><c:"+property+"/></prop></remove></propertyupdate>";
+      assertThat(sendAs("PROPPATCH",book,patch,aliceAuth).body())
+          .contains("403 Forbidden","424 Failed Dependency","cannot-modify-protected-property");
+    }
+    assertThat(sendAs("COPY",book,"",aliceAuth,"Destination",base+copy).statusCode()).isEqualTo(201);
+    assertThat(sendAs("MOVE",copy,"",aliceAuth,"Destination",base+renamed).statusCode()).isEqualTo(201);
+    for(String path:List.of(book,renamed)){
+      var result=sendAs("PROPFIND",path,propfind,aliceAuth,"Depth","0");
+      assertThat(result.statusCode()).isEqualTo(207);
+      assertThat(result.body()).contains("Équipe &amp; amis","text/vcard","3.0","4.0","1048576",
+          "i;ascii-casemap","i;unicode-casemap").doesNotContain("Invalid","404 Not Found");
+      assertThat(sendAs("PROPFIND",path,"",aliceAuth,"Depth","0").body())
+          .doesNotContain("addressbook-description","supported-address-data","supported-collation-set","max-resource-size");
+      var response=sendAs("OPTIONS",path,"",aliceAuth);
+      assertThat(response.headers().firstValue("DAV").orElseThrow()).contains("addressbook","extended-mkcol");
+      assertThat(response.headers().firstValue("Allow").orElseThrow()).contains("REPORT").doesNotContain("LOCK");
+    }
   }
 }

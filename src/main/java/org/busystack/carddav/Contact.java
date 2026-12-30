@@ -86,7 +86,8 @@ record Contact(String uid, String version, List<Field> fields) {
     var result = new StringBuilder();
     if ("i;ascii-casemap".equalsIgnoreCase(collation)) {
       input.codePoints().forEach(cp -> result.appendCodePoint(cp>='a' && cp<='z'?cp-32:cp));
-    } else if (collation.isEmpty() || "i;unicode-casemap".equalsIgnoreCase(collation)) {
+    } else if (collation.isEmpty() || "default".equalsIgnoreCase(collation)
+        || "i;unicode-casemap".equalsIgnoreCase(collation)) {
       input.codePoints().forEach(cp -> result.append(Normalizer.normalize(
           Character.toString(Character.toTitleCase(cp)), Normalizer.Form.NFKD)));
     } else throw new DavException(403,card("supported-collation"));

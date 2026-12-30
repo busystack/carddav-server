@@ -111,6 +111,23 @@ sync history and a private owner ACL. MOVE renames an owned book in its
 home and retains grants and change history. Use Overwrite F to protect an
 existing destination. Nested address books are rejected.
 
+### Representation requests and queries
+
+Use `Accept: text/vcard;version=4.0` or `version=3.0` to select a GET
+representation. Omitting Accept preserves the original version. The
+address-data selector inside REPORT defaults to version 3.0. Request 4.0
+explicitly for group membership and extended N or ADR components. A
+downgrade that would discard those fields fails with a 415 response and
+the supported-address-data-conversion condition. Multiget reports that
+error on the affected member so the other contacts remain available.
+
+Request supported-collation-set on either the book or a member. Omission
+and the special identifier `default` select `i;unicode-casemap`. The
+`i;ascii-casemap` collation folds only ASCII letters. Query requires a
+Depth header. Multiget requires Depth 0 and one or more local DAV:hrefs.
+The writable addressbook-description is returned on explicit selection.
+The supported media types, collation set and maximum size are protected.
+
 ## Offline backup and isolated restoration
 
 Keep this bundle with its checksums. The tarball preserves script permissions. Stop every application process and job,

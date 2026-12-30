@@ -46,6 +46,24 @@ device credential, local PKCE and real-provider scenarios independently.
 | [RFC 6352 §§5.1.1,8.7.2](https://datatracker.ietf.org/doc/html/rfc6352#section-5.1.1) | VCardRules refuses downgrades that would drop group membership or extended name and address components. A conversion failure produces 415 with supported-address-data-conversion on GET or the individual DAV response. Other requested cards remain usable. | failedConversionsStayLocalToOneResponseAndKeepTheSourceIntact |
 | [RFC 6350 §§5.4,6.6.5,10.1](https://datatracker.ietf.org/doc/html/rfc6350#section-5.4) | VCardRules checks UTF-8 and media version, counts alternate structured names by ALTID and requires group kind for MEMBER. Rejected replacements leave bytes, ETag and sync token unchanged. | mediaParametersAndCardinalityAreCheckedBeforeUpdatingTheVersion |
 
+## CardDAV discovery and report decisions
+
+These checks run with the same PostgreSQL and direct /team HTTPS fixture
+as the address book table. Browser rows use the installed candidate.
+Section numbers refer to [RFC 6352](https://datatracker.ietf.org/doc/html/rfc6352).
+
+| Sections | Mechanism and operator-visible behavior | Verification |
+| --- | --- | --- |
+| §§1–3, 6.1, 8, 13 | AddressBooks advertises the addressbook token, extended MKCOL and supported reports. HTTPS is required on the public URL. The TLS profile exercises separate credentials and allows no human password for DAV. Complete Class 3 and ACL assessment remains open. | collectionMetadataAndDiscoverySurviveCopiesAndRenames, reportDiscoveryPreconditionsAndLimitedQueriesOnBooksAndMembers, passkeys.mjs |
+| §§5.2, 6.3.1, 6.3.2.1 | Each address book is both a DAV collection and a CARDDAV addressbook. Only single address objects are accepted inside it. MKCOL and transfers into a nested location fail with addressbook-collection-location-ok. | collectionMetadataAndDiscoverySurviveCopiesAndRenames, collectionTransfersRespectDepthNamespacePropertiesAndGrantBoundaries |
+| §§6.2.1–3, 8.3.1 | AddressBooks permits an international addressbook-description. It protects max-resource-size, supported-address-data and supported-collation-set. The values survive depth-infinity copy and rename. A failed update leaves the old description intact. Explicit selection retrieves these values, allprop omits them. | collectionMetadataAndDiscoverySurviveCopiesAndRenames |
+| §§6.3.2.1–3 | VCardRules checks the media version. AddressBooks enforces size, one card, UID uniqueness and replacement restrictions. On a successful untransformed PUT the validator describes the whole resource. A converted GET has a separate strong validator and Vary Accept. | isolatedBooksPreserveOriginalVcardsAndRejectUidConflicts, mediaParametersAndCardinalityAreCheckedBeforeUpdatingTheVersion, negotiatedRepresentationsAndOrderedPropertyChangesPreserveTheSource |
+| §§7.1.1–2, 9.3–4 | PrincipalDirectory exposes the current account's fixed addressbook-home-set on request and restricts search to visible principals. Accounts do not imply a contact. An unassigned principal-address is absent. | expandsOnlyAuthorizedHrefsAndRestrictsPrincipalSearch, passkeys.mjs |
+| §§8.1–2, 8.6–7, 10.3–4 | Query and multiget are on books and members. Ordinary collections route principal and expansion reports. ContactQuery accepts address-data as a selector within DAV:prop. PROPFIND and propname never enumerate it. The response escapes XML character data. | reportDiscoveryPreconditionsAndLimitedQueriesOnBooksAndMembers, groupedFiltersProjectionAndExtendedVcardFieldsKeepTheWholeObjectValidator |
+| §§8.3, 8.5, 10.5 | Both resources advertise two collations. Contact.collate accepts the special default identifier. An unsupported identifier, including a wildcard, gives supported-collation. Unknown property names still participate in filters. | groupedFiltersProjectionAndExtendedVcardFieldsKeepTheWholeObjectValidator, reportDiscoveryPreconditionsAndLimitedQueriesOnBooksAndMembers |
+| §§8.6.1, 8.7 | On truncation the extra 507 response does not consume a requested match. Multiget isolates missing and out-of-scope members from successful siblings and never dereferences their URLs. | reportDiscoveryPreconditionsAndLimitedQueriesOnBooksAndMembers, groupedFiltersProjectionAndExtendedVcardFieldsKeepTheWholeObjectValidator, failedConversionsStayLocalToOneResponseAndKeepTheSourceIntact |
+| §§11, 13 and [RFC 6764 §6](https://datatracker.ietf.org/doc/html/rfc6764#section-6) | Direct root and proxy checks require the exact 308 CardDAV discovery URL. DNS records are operator-managed. The automated fixture does not exercise public DNS. | scripts/verify-browser.sh root and proxy |
+
 ## RFC 6352 errata
 
 [The RFC Editor records](https://errata.rfc-editor.org/search/?rfc_number=6352)

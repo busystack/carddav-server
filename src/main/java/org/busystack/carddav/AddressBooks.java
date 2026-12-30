@@ -545,7 +545,9 @@ class AddressBooks {
     supported.addAll(List.of(d("principal-collection-set"),d("supported-report-set")));
     if(item!=null) {
       supported.addAll(List.of(d("getetag"),d("getcontenttype"),d("getcontentlength"),d("getlastmodified")));
-      if(report)supported.add(card("address-data"));
+      supported.add(card("supported-collation-set"));
+      // RFC 6352 §10.4. address-data is a report selector, never an enumerated property.
+      if(report && request!=null && child(request,DAV,"prop")!=null)supported.add(card("address-data"));
     } else if(book!=null) supported.addAll(List.of(card("supported-address-data"),card("max-resource-size"),
         card("supported-collation-set"),d("sync-token")));
     var explicit=request==null?null:child(request,DAV,"prop");
@@ -646,8 +648,15 @@ class AddressBooks {
       if(links.isEmpty())throw new DavException(400,null);
       for(var link:links){
         String href=scalarText(link);
-        var target=parts(href);
-        if(target.size()!=4||!target.subList(0,3).equals(parts(base))||
+        final List<String> target;
+        try {
+          target=parts(href);
+        } catch (DavException invalidHref) {
+          if (invalidHref.status()!=403) throw invalidHref;
+          missing(root,href);
+          continue;
+        }
+        if(href.endsWith("/") || target.size()!=4||!target.subList(0,3).equals(parts(base))||
             member!=null&&!member.name().equals(target.getLast())) {missing(root,href);continue;}
         var item=find(book.id(),target.getLast());
         if(item==null)missing(root,href);
