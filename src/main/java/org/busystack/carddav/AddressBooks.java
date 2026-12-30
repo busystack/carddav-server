@@ -57,6 +57,12 @@ class AddressBooks {
     response.setHeader("Location",deployment.davRoot());
   }
 
+  // Explicit mapping prevents MVC's synthetic OPTIONS response from hiding DAV capabilities.
+  @RequestMapping(value="/dav/**",method=org.springframework.web.bind.annotation.RequestMethod.OPTIONS)
+  void options(HttpServletRequest request,HttpServletResponse response,Authentication auth)throws IOException {
+    handle(request,response,auth);
+  }
+
   @RequestMapping("/dav/**")
   void handle(HttpServletRequest request,HttpServletResponse response,Authentication authentication)
       throws IOException {
