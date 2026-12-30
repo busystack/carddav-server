@@ -250,4 +250,50 @@ class AddressBooksIT {
         .method("PROPFIND",HttpRequest.BodyPublishers.noBody()).build();
     assertThat(http.send(hidden,HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(404);
   }
+
+  @Test
+  void grantsAreAtomicAndRevocationFencesAccessAndContinuations()throws Exception{
+    String book=home+"shared/";
+    String mk="<mkcol xmlns='DAV:'><set><prop><resourcetype><collection/>"
+        +"<addressbook xmlns='urn:ietf:params:xml:ns:carddav'/></resourcetype></prop></set></mkcol>";
+    assertThat(sendAs("MKCOL",book,mk,aliceAuth).statusCode()).isEqualTo(201);
+    String card="BEGIN:VCARD\r\nVERSION:4.0\r\nUID:one\r\nFN:Alice\r\nEND:VCARD\r\n";
+    String file=book+"a.vcf";
+    assertThat(sendAs("PUT",file,card,aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("PUT",book+"b.vcf",card.replace("one","two"),aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("GET",file,"",bobAuth).statusCode()).isEqualTo(404);
+    String read="<acl xmlns='DAV:'><ace><principal><href>/team/dav/principals/"+bob
+        +"/</href></principal><grant><privilege><read/></privilege></grant></ace></acl>";
+    assertThat(sendAs("ACL",book,read,aliceAuth).statusCode()).isEqualTo(200);
+    assertThat(sendAs("GET",file,"",bobAuth).body()).isEqualTo(card);
+    assertThat(sendAs("DELETE",file,"",bobAuth).body()).contains("need-privileges");
+    assertThat(sendAs("ACL",book,read,bobAuth).statusCode()).isEqualTo(403);
+    var selector="<propfind xmlns='DAV:'><prop><acl/><owner/><current-user-principal/>"
+        +"<current-user-privilege-set/></prop></propfind>";
+    assertThat(sendAs("PROPFIND",file,selector,bobAuth,"Depth","0").body())
+        .contains("inherited",alice.toString(),bob.toString()).doesNotContain("write-content");
+    String unchanged=token(page(book,""));
+    assertThat(sendAs("ACL",book,read.replace("grant","deny"),aliceAuth).body()).contains("grant-only");
+    assertThat(token(page(book,""))).isEqualTo(unchanged);
+    assertThat(sendAs("GET",file,"",bobAuth).statusCode()).isEqualTo(200);
+    var group=UUID.randomUUID();
+    jdbc.update("INSERT INTO public.sharing_groups(id,name,created_by) VALUES (?,?,?)",group,"Team-"+group,alice);
+    jdbc.update("INSERT INTO public.sharing_group_members(group_id,account_id) VALUES (?,?)",group,bob);
+    var write=read.replace(bob.toString(),group.toString()).replace("</grant>","<privilege><write/></privilege></grant>");
+    assertThat(sendAs("ACL",book,write,aliceAuth).statusCode()).isEqualTo(200);
+    assertThat(sendAs("PUT",file,card.replace("Alice","Changed"),bobAuth).statusCode()).isEqualTo(204);
+    assertThat(sendAs("GET",file,"",aliceAuth).body()).contains("Changed");
+    assertThat(sendAs("DELETE",book,"",bobAuth).statusCode()).isEqualTo(403);
+    var first="<sync-collection xmlns='DAV:'><sync-token></sync-token><sync-level>1</sync-level>"
+        +"<limit><nresults>1</nresults></limit></sync-collection>";
+    var cursor=token(sendAs("REPORT",book,first,bobAuth).body());
+    var continuation=first.replace("</sync-token>",cursor+"</sync-token>");
+    jdbc.update("DELETE FROM public.sharing_group_members WHERE group_id=?",group);
+    assertThat(sendAs("REPORT",book,continuation,bobAuth).statusCode()).isEqualTo(404);
+    assertThat(sendAs("GET",file,"",bobAuth).statusCode()).isEqualTo(404);
+    jdbc.update("INSERT INTO public.sharing_group_members(group_id,account_id) VALUES (?,?)",group,bob);
+    assertThat(sendAs("REPORT",book,continuation,bobAuth).body()).contains("valid-sync-token");
+    assertThat(sendAs("ACL",book,"<acl xmlns='DAV:'/>",aliceAuth).statusCode()).isEqualTo(200);
+    assertThat(sendAs("GET",file,"",bobAuth).statusCode()).isEqualTo(404);
+  }
 }

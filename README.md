@@ -97,3 +97,21 @@ DAV:acl-principal-prop-set. Nested properties resolve within the configured
 origin and the authorized resource tree. External references never trigger
 an HTTP request. Expansion has a 16-level nesting bound and a 10,000-response
 work bound in addition to the shared XML response budget.
+
+## Address book sharing
+
+The owner can replace the grant list with ACL on an address book. Send an
+ordered DAV:acl with up to 1,000 DAV:ace entries, each naming a distinct
+account or group by canonical principal URL. Use DAV:grant containing a
+DAV:read privilege and optionally DAV:write. An empty ACL removes all
+explicit shares. The owner retains the protected all privilege. Contact
+resources inherit these grants. Write permits editing contacts and writable
+properties. Only the owner may delete the book or change the ACL.
+
+Administrators create groups and add or remove users by username on the
+administration page. A member discovers shared books by requesting Depth 1
+on their own home. Use the returned owner URL without rewriting its path.
+Direct and group access combine, and recipients see only their applicable
+entries and the protected owner entry. An ACL or relevant group change
+invalidates sync cursors. Restart with an empty token on DAV:valid-sync-token.
+A removed recipient gets 404 even when presenting an earlier cursor.
