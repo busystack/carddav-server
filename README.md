@@ -32,7 +32,7 @@ Do not use this development candidate for production data.
 
 To initialize an empty installation run the following offline command from the bundle directory.
 
-`docker compose run --rm initialization --spring.main.web-application-type=none --busystack.issue-initialization-code=true`
+`bash scripts/initialize.sh`
 
 Use the single-use code at /setup within 15 minutes. Register a passkey, complete verification, and issue a named application password from the account page. Use the displayed username and application password over HTTPS.
 
@@ -73,3 +73,14 @@ docker compose run --rm -v /private/password:/run/recovery:ro initialization \
 
 Re-enroll passkeys and issue new application credentials. Keep externally
 managed accounts disabled until their identity binding has been reverified.
+
+## Packaged browser qualification
+
+After packaging and the isolated restore test, run `bash scripts/verify-browser.sh`
+on a disposable Linux Docker host with GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT
+set to unique numeric identifiers. The test uses its own database, private
+test CA, TLS listener under /team and Chromium with a virtual CTAP2 authenticator.
+It exercises setup, passkey enrollment and returning sign-in, account creation
+and disabling, Basic and Digest credential issuance and independent revocation,
+and resource creation, retrieval and deletion. It rejects both a human login
+password and a browser session as DAV authentication. No provider is configured.
