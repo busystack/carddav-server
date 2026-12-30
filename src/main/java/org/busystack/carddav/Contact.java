@@ -43,7 +43,8 @@ record Contact(String uid, String version, List<Field> fields) {
       for (int i=1; i<end; i++) {
         String line = lines[i];
         int colon = delimiter(line, ':');
-        if (colon < 1) throw invalid();
+        if (colon < 1 || line.codePoints().anyMatch(cp -> cp < 32 && cp != '\t' || cp == 127))
+          throw invalid();
         String raw = line.substring(0,colon);
         String key = raw.split(";",2)[0];
         String name = key.substring(key.lastIndexOf('.')+1).toUpperCase(Locale.ROOT);

@@ -26,9 +26,35 @@ final class VCardRules {
     if (!"4.0".equals(card.version())) return;
     var unique = Set.of("KIND", "N", "BDAY", "ANNIVERSARY", "GENDER", "PRODID", "REV");
     Map<String,String> alternatives = new HashMap<>();
+    Set<String> sources = new HashSet<>();
+    Set<String> references = new HashSet<>();
     boolean group = false, members = false;
     for (Field field : card.fields()) {
-      var params = parameters(field.raw());
+      var params = parameters(field.raw(), true);
+      for (String pref : params.getOrDefault("PREF", List.of())) {
+        if (!pref.matches("[0-9]{1,2}|100") || Integer.parseInt(pref) == 0) throw invalid();
+      }
+      if (params.getOrDefault("SORT-AS", List.of()).size() > components(field.value())) throw invalid();
+      if (params.containsKey("PID")) {
+        if (unique.contains(field.name()) || Set.of("UID", "VERSION", "CLIENTPIDMAP").contains(field.name()))
+          throw invalid();
+        for (String pid : params.get("PID")) {
+          int dot = pid.indexOf('.');
+          positive(dot < 0 ? pid : pid.substring(0, dot));
+          if (dot >= 0) references.add(positive(pid.substring(dot + 1)));
+        }
+      }
+      if (field.name().equals("CLIENTPIDMAP")) {
+        int split = field.value().indexOf(';');
+        if (split < 1) throw invalid();
+        sources.add(positive(field.value().substring(0, split)));
+        try {
+          if (!java.net.URI.create(field.value().substring(split + 1)).isAbsolute()) throw invalid();
+        } catch (IllegalArgumentException malformed) {
+          throw invalid();
+        }
+      }
+      ConversionMetadata.validate(field, params);
       if (unique.contains(field.name())) {
         var ids = params.getOrDefault("ALTID", List.of());
         if (ids.size() > 1) throw invalid();
@@ -47,7 +73,15 @@ final class VCardRules {
         }
       }
     }
-    if (members && !group) throw invalid();
+    if (members && !group || !sources.containsAll(references)) throw invalid();
+  }
+
+  // RFC 6350 §§5.5 and 6.7.7 use integers. Compare without a machine word limit.
+  private static String positive(String value) {
+    int start = 0;
+    while (start < value.length() && value.charAt(start) == '0') start++;
+    if (start == value.length() || !value.matches("[0-9]+")) throw invalid();
+    return value.substring(start);
   }
 
   private static DavException unsupported() {
@@ -67,7 +101,8 @@ final class VCardRules {
   static void requireRepresentable(Contact source, String target) {
     if (!"3.0".equals(target) || !"4.0".equals(source.version())) return;
     for (Field field : source.fields()) {
-      if (field.name().equals("MEMBER")
+      if (field.name().equals("JSPROP") || parameters(field.raw()).containsKey("JSCOMPS")
+          || field.name().equals("MEMBER")
           || field.name().equals("KIND") && !field.value().equalsIgnoreCase("individual")
           || field.name().equals("N") && components(field.value()) > 5
           || field.name().equals("ADR") && components(field.value()) > 7)
@@ -88,6 +123,10 @@ final class VCardRules {
 
   /** Delimiters inside quoted parameter values are data. Decode RFC 6868 after splitting. */
   static Map<String,List<String>> parameters(String raw) {
+    return parameters(raw, false);
+  }
+
+  private static Map<String,List<String>> parameters(String raw, boolean admission) {
     int first = raw.indexOf(';');
     if (first == -1) return Map.of();
     Map<String,List<String>> result = new HashMap<>();
@@ -111,6 +150,8 @@ final class VCardRules {
           throw invalid();
         }
         if (value.contains("\"")) throw invalid();
+        if (admission && (name.equals("JSPTR") || name.equals("JSCOMPS"))
+            && (i == start || raw.charAt(start) != '"')) throw invalid();
         result.computeIfAbsent(name, ignored -> new ArrayList<>()).add(
             value.replace("^^","\0").replace("^'","\"").replace("^n","\n").replace('\0','^'));
         if (c == ';') name = null;

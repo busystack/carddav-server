@@ -558,6 +558,68 @@ class AddressBooksIT {
   }
 
   @Test
+  void sourceIdentifiersAndPreferencesAreValidatedAcrossTheEntireCard() throws Exception {
+    String book=home+"sources/", person=book+"person.vcf";
+    createBook(book);
+    String raw=contact(UUID.randomUUID().toString()).replace("FN:Test",
+        "FN:Test\r\nN;SORT-AS=\"Doe\",\"Jane\":Doe;Jane;;;\r\n"
+        +"EMAIL;PREF=1;PID=3.01,4.2:one@example.org\r\nEMAIL;PREF=100;PID=5:two@example.org\r\n"
+        +"CLIENTPIDMAP:2;urn:uuid:"+UUID.randomUUID()+"\r\nCLIENTPIDMAP:1;urn:uuid:"+UUID.randomUUID());
+    var made=sendAs("PUT",person,raw,aliceAuth);
+    assertThat(made.statusCode()).isEqualTo(201);
+    String token=token(page(book,""));
+    for(String bad:List.of(raw.replace("PREF=1;","PREF=0;"),raw.replace("PREF=100","PREF=101"),
+        raw.replace("3.01","0.01"),raw.replace("4.2","4.0"),raw.replace("4.2","4.2.1"),
+        raw.replace("MAP:2","MAP:3"),raw.replace("MAP:1","MAP:0"),raw.replace("MAP:2;urn:uuid:","MAP:2;relative/"),
+        raw.replace("PID=5","PID="),raw.replace("UID:","UID;PID=1:"),
+        raw.replace("CLIENTPIDMAP:2","CLIENTPIDMAP;PID=2:2"),
+        raw.replace("N;SORT-AS=","N;SORT-AS=a,b,c,d,"))) {
+      var rejected=sendAs("PUT",person,bad,aliceAuth);
+      assertThat(rejected.statusCode()).isEqualTo(403);
+      assertThat(rejected.body()).contains("valid-address-data");
+    }
+    var original=sendAs("GET",person,"",aliceAuth);
+    assertThat(original.body()).isEqualTo(raw);
+    assertThat(original.headers().firstValue("ETag")).isEqualTo(made.headers().firstValue("ETag"));
+    assertThat(token(page(book,token))).isEqualTo(token);
+  }
+
+  @Test
+  void conversionMetadataSurvivesFoldingProjectionAndRejectedReplacement() throws Exception {
+    String book=home+"conversion-data/", person=book+"person.vcf";
+    createBook(book);
+    String raw=contact(UUID.randomUUID().toString()).replace("FN:Test",
+        "FN:John Doe\r\nN;JSCOMPS=\";1;2;2,1;0;6;4,1\":Doe;John;P.,Q.;;Jr.,M.D.;;Jr.\r\n"
+        +"ADR;JSCOMPS=\"s,\\, ;11;s, ;10;3\":;;54321 Oak St;Reston;;;;;;;Oak St;54321;;;;;;\r\n"
+        +"JSPROP;JSPTR=\"example.org:extra~1field\":{\"label\":\"two words\"\\,\r\n \"active\":true}");
+    var created=sendAs("PUT",person,raw,aliceAuth);
+    assertThat(created.statusCode()).isEqualTo(201);
+    String watermark=token(page(book,""));
+    String query="<C:addressbook-query xmlns:D='DAV:' xmlns:C='urn:ietf:params:xml:ns:carddav'>"
+        +"<D:prop><D:getetag/><C:address-data version='4.0'><C:prop name='JSPROP'/></C:address-data></D:prop>"
+        +"<C:filter><C:prop-filter name='JSPROP'><C:param-filter name='JSPTR'>"
+        +"<C:text-match match-type='equals'>example.org:extra~1field</C:text-match>"
+        +"</C:param-filter></C:prop-filter></C:filter></C:addressbook-query>";
+    assertThat(sendAs("REPORT",book,query,aliceAuth,"Depth","1").body())
+        .contains("person.vcf","JSPROP;JSPTR","two words","active").doesNotContain("JSCOMPS");
+    assertThat(sendAs("GET",person,"",aliceAuth,"Accept","text/vcard;version=3.0").body())
+        .contains("supported-address-data-conversion");
+    for(String bad:List.of(raw.replace("2,1;0","2,0;0"),raw.replace("2,1;0","2,2;0"),
+        raw.replace("2,1;0","2,1"),raw.replace("11;s, ","19;s, "),
+        raw.replace("JSPTR","X-MISSING"),raw.replace("~1field","~2field"),
+        raw.replace("JSPTR=\"example.org:extra~1field\"","JSPTR=unquoted"),
+        raw.replace("true}","true }"),raw.replace("true}","true"),raw.replace("true}","true}{}"))) {
+      var response=sendAs("PUT",person,bad,aliceAuth);
+      assertThat(response.statusCode()).isEqualTo(403);
+      assertThat(response.body()).contains("valid-address-data");
+    }
+    var original=sendAs("GET",person,"",aliceAuth);
+    assertThat(original.body()).isEqualTo(raw);
+    assertThat(original.headers().firstValue("ETag")).isEqualTo(created.headers().firstValue("ETag"));
+    assertThat(token(page(book,watermark))).isEqualTo(watermark);
+  }
+
+  @Test
   void collectionMetadataAndDiscoverySurviveCopiesAndRenames() throws Exception {
     String book=home+"directory/", copy=home+"directory-copy/", renamed=home+"directory-renamed/";
     String base="https://calendar.example/team/dav";
