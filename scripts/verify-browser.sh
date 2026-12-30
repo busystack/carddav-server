@@ -31,13 +31,16 @@ mkdir fixture
 openssl rand -hex 24 > fixture/local-link
 openssl rand -hex 24 > fixture/local-outage
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj '/CN=Disposable qualification CA' \
-  -addext 'basicConstraints=critical,CA:TRUE' -keyout ca.key -out fixture/ca.pem 2>/dev/null
+  -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+  -addext 'subjectKeyIdentifier=hash' -keyout ca.key -out fixture/ca.pem 2>/dev/null
 openssl req -newkey rsa:2048 -nodes -subj '/CN=localhost' -keyout server.key -out server.csr 2>/dev/null
-printf '%s\n' 'subjectAltName=DNS:localhost,IP:127.0.0.1' 'extendedKeyUsage=serverAuth' 'basicConstraints=critical,CA:FALSE' > server.ext
+printf '%s\n' 'subjectAltName=DNS:localhost,IP:127.0.0.1' 'extendedKeyUsage=serverAuth' 'basicConstraints=critical,CA:FALSE' \
+  'keyUsage=critical,digitalSignature,keyEncipherment' 'authorityKeyIdentifier=keyid' 'subjectKeyIdentifier=hash' > server.ext
 openssl x509 -req -days 2 -in server.csr -CA fixture/ca.pem -CAkey ca.key -CAcreateserial -extfile server.ext -out server.crt
+openssl verify -x509_strict -purpose sslserver -verify_hostname localhost -CAfile fixture/ca.pem server.crt
 openssl pkcs12 -export -in server.crt -inkey server.key -certfile fixture/ca.pem -name tomcat \
   -passout env:FIXTURE_PASSWORD -out server.p12
-chmod 0444 service admin server.p12
+chmod 0444 service admin server.p12 fixture/ca.pem
 chmod 0755 scripts/init-db.sh
 export BUSYSTACK_TLS_KEY_STORE="$dir/server.p12" BUSYSTACK_TLS_CA="$dir/fixture/ca.pem"
 export BUSYSTACK_TLS_PASSWORD_FILE="$dir/server-password" BUSYSTACK_DAV_DIGEST_ENABLED=true
@@ -46,7 +49,24 @@ chmod 0444 server-password
 docker compose up -d --wait --wait-timeout 180 database
 bash scripts/initialize.sh | tail -n 1 > fixture/code
 grep -qEx '[a-zA-Z0-9_-]{43}' fixture/code
-docker compose up -d --wait --wait-timeout 180 application
+tls_start() {
+  if docker compose up -d --wait --wait-timeout 180 "$@" application; then return 0; fi
+  # Diagnostic output never includes the environment, full logs or private key material.
+  docker compose exec -T application bash -ec '
+    command -v openssl
+    for f in /tls/ca.pem /tls/server.p12 /run/secrets/server.ssl.key-store-password; do
+      if test -r "$f"; then echo "$f readable"; else echo "$f unreadable"; fi
+    done
+    openssl s_client -brief -connect 127.0.0.1:8080 -servername localhost -verify_return_error \
+      -verify_hostname localhost -CAfile /tls/ca.pem </dev/null
+  ' || true
+  docker compose logs --no-log-prefix application |
+    grep -Eo '([[:alnum:]_]+\.)+[[:alnum:]_]+(Exception|Error)' | sort -u | head -n 20 || true
+  curl --cacert fixture/ca.pem --silent --show-error --max-time 5 -o /dev/null \
+    --write-out 'Trusted readiness status %{http_code}\n' "$BUSYSTACK_PUBLIC_BASE_URL/actuator/health/readiness" || true
+  return 1
+}
+tls_start
 curl --cacert fixture/ca.pem --silent --show-error --fail --max-time 4 --retry 50 \
   --retry-all-errors --retry-delay 2 "$BUSYSTACK_PUBLIC_BASE_URL/actuator/health/readiness" |
   python3 -c 'import json,sys; assert json.load(sys.stdin)["status"]=="UP"'
@@ -58,7 +78,8 @@ docker run --network host --rm -v "$dir/fixture:/fixture:ro" \
 docker compose stop application
 docker build -t busystack-keycloak-browser:26.8.4 "$source_root/qualification/keycloak"
 openssl req -newkey rsa:2048 -nodes -subj '/CN=idp.identity.test' -keyout server.key -out idp.csr 2>/dev/null
-printf '%s\n' 'subjectAltName=DNS:idp.identity.test' 'extendedKeyUsage=serverAuth' 'basicConstraints=critical,CA:FALSE' > idp.ext
+printf '%s\n' 'subjectAltName=DNS:idp.identity.test' 'extendedKeyUsage=serverAuth' 'basicConstraints=critical,CA:FALSE' \
+  'keyUsage=critical,digitalSignature,keyEncipherment' 'authorityKeyIdentifier=keyid' 'subjectKeyIdentifier=hash' > idp.ext
 openssl x509 -req -days 2 -in idp.csr -CA fixture/ca.pem -CAkey ca.key -CAcreateserial -extfile idp.ext -out server.pem
 # The application's private key remains in its independent PKCS#12 file.
 chmod 0444 server.key server.pem
@@ -82,7 +103,7 @@ scenario(){
     -e BUSYSTACK_BROWSER_URL="$BUSYSTACK_PUBLIC_BASE_URL" -e SCENARIO="$1" "$browser"
 }
 start_service(){
-  docker compose up -d --wait --wait-timeout 180 --no-deps application
+  tls_start --no-deps
   curl --cacert fixture/ca.pem --silent --show-error --fail --max-time 4 --retry 50 \
     --retry-all-errors --retry-delay 2 "$BUSYSTACK_PUBLIC_BASE_URL/actuator/health/readiness" |
     python3 -c 'import json,sys; assert json.load(sys.stdin)["status"]=="UP"'
