@@ -1,0 +1,213 @@
+package org.busystack.carddav;
+
+import static org.busystack.carddav.Contact.invalid;
+
+import java.time.DateTimeException;
+import java.time.LocalDate;
+import java.util.*;
+import java.util.regex.Pattern;
+
+/** Wire grammar, independent of ez-vcard's fallback to RawProperty on parse warnings. */
+final class VCardValues {
+  private VCardValues() {}
+  private static final Set<String> TEXT = Set.of("FN","N","NICKNAME","ADR","EMAIL","TITLE","ROLE",
+      "ORG","CATEGORIES","NOTE","PRODID","VERSION");
+  private static final Set<String> TEXT4 = Set.of("KIND","XML","GENDER","PRONOUNS","GRAMGENDER",
+      "EXPERTISE","HOBBY","INTEREST","JSPROP");
+  private static final Set<String> TEXT3 = Set.of("NAME","PROFILE","LABEL","MAILER","SORT-STRING","CLASS");
+  private static final Set<String> URI = Set.of("URL","SOURCE","IMPP","CALADRURI","CALURI","FBURL");
+  private static final Set<String> URI4 = Set.of("PHOTO","LOGO","SOUND","GEO","MEMBER",
+      "ORG-DIRECTORY","CONTACT-URI");
+  private static final Set<String> STRUCTURED = Set.of("N","ADR","ORG","GENDER");
+  private static final Set<String> LIST = Set.of("N","ADR","NICKNAME","CATEGORIES");
+
+  // The first type in each row is the default. Unregistered extensions remain opaque
+  // unless the sender identifies the value type.
+  private static List<String> types(String name, boolean v4) {
+    if (TEXT.contains(name) || (v4 ? TEXT4 : TEXT3).contains(name)) return List.of("text");
+    if (URI.contains(name) || v4 && URI4.contains(name)) return List.of("uri");
+    if (v4) return switch (name) {
+      case "BDAY","ANNIVERSARY","DEATHDATE" -> List.of("date-and-or-time","text");
+      case "REV","CREATED" -> List.of("timestamp");
+      case "UID","KEY","RELATED","SOCIALPROFILE" -> List.of("uri","text");
+      case "BIRTHPLACE","DEATHPLACE","TEL" -> List.of("text","uri");
+      case "LANG","LANGUAGE" -> List.of("language-tag");
+      case "TZ" -> List.of("text","utc-offset","uri");
+      default -> List.of();
+    };
+    return switch (name) {
+      case "UID" -> List.of("text");
+      case "BDAY" -> List.of("date","date-time");
+      case "REV" -> List.of("date-time","date");
+      case "PHOTO","LOGO","SOUND" -> List.of("binary","uri");
+      case "KEY" -> List.of("text","binary");
+      case "TEL" -> List.of("phone-number","text");
+      case "TZ" -> List.of("utc-offset","text");
+      case "AGENT" -> List.of("vcard","uri","text");
+      default -> List.of();
+    };
+  }
+
+  static void validate(Contact.Field field, Map<String,List<String>> params, boolean v4) {
+    var name = field.name();
+    String raw = field.value();
+    for (var key : List.of("VALUE","PREF","ALTID","LANGUAGE","CALSCALE","ENCODING","CHARSET",
+        "MEDIATYPE","GEO","TZ","LABEL","INDEX","PROP-ID"))
+      if (params.containsKey(key) && params.get(key).size()!=1) throw invalid();
+    var allowed = types(name,v4);
+    var kind = valueType(params,allowed);
+    if (!v4 && !params.containsKey("VALUE") && (name.equals("REV") || name.equals("BDAY")))
+      kind = raw.contains("T") ? "date-time" : "date";
+    if (!allowed.isEmpty() && !allowed.contains(kind)) throw invalid();
+    if (params.containsKey("VALUE") && !kind.matches("[a-zA-Z0-9-]+")) throw invalid();
+    if (params.containsKey("CHARSET") && (v4 || !"UTF-8".equalsIgnoreCase(params.get("CHARSET").getFirst())))
+      throw invalid();
+    if (params.containsKey("ENCODING") && (v4 || !"b".equalsIgnoreCase(params.get("ENCODING").getFirst())))
+      throw invalid();
+    if (params.containsKey("CALSCALE") && (!kind.equals("date-and-or-time") || raw.startsWith("T")))
+      throw invalid();
+    if (params.containsKey("SORT-AS") && !Set.of("N","ADR","ORG").contains(name)) throw invalid();
+    if (params.containsKey("LANGUAGE")) {
+      if (kind.equals("date-and-or-time")) throw invalid();
+      language(params.get("LANGUAGE").getFirst());
+    }
+    for (String token : params.getOrDefault("TYPE",List.of()))
+      if (!token.matches("[A-Za-z0-9-]+")) throw invalid();
+
+    if (!v4) {
+      if (name.equals("N") && VCardRules.components(raw)>5
+          || name.equals("ADR") && VCardRules.components(raw)>7) throw invalid();
+      if (name.equals("GEO") && !raw.matches("[+-]?[0-9]+(?:\\.[0-9]+)?;[+-]?[0-9]+(?:\\.[0-9]+)?"))
+        throw invalid();
+      if (name.equals("PROFILE") && !raw.equalsIgnoreCase("VCARD")) throw invalid();
+      if (name.equals("CLASS") && !raw.matches("[A-Za-z0-9-]+")) throw invalid();
+    } else {
+      if (name.equals("KIND") && !raw.matches("[A-Za-z0-9-]+")) throw invalid();
+      if (name.equals("GENDER") && (!raw.split(";",2)[0].matches("(?i)[MFONU]?")
+          || VCardRules.components(raw)>2)) throw invalid();
+    }
+
+    switch (kind) {
+      case "uri" -> {
+        try {
+          // RFC 6350 errata 3845 and 3846 address commas in data and geo URIs.
+          if (!java.net.URI.create(v4 ? raw.replace("\\,",",") : raw).isAbsolute() || !raw.chars().allMatch(c -> c<128)) throw invalid();
+        } catch (IllegalArgumentException bad) { throw invalid(); }
+      }
+      case "language-tag" -> language(raw);
+      case "timestamp","date-and-or-time","date","date-time" -> date(raw,kind,v4);
+      case "utc-offset" -> {
+        if (!(v4 ? OFFSET4 : OFFSET3).matcher(raw).matches()) throw invalid();
+      }
+      case "binary" -> {
+        if (!params.containsKey("ENCODING")) throw invalid();
+        try { Base64.getDecoder().decode(raw); }
+        catch (IllegalArgumentException malformed) { throw invalid(); }
+      }
+      case "text" -> {
+        if (params.containsKey("ENCODING")) throw invalid();
+        decoded(field,true);
+      }
+    }
+  }
+
+  private static void language(String value) {
+    try { new Locale.Builder().setLanguageTag(value); }
+    catch (IllformedLocaleException malformed) { throw invalid(); }
+  }
+
+  private static String valueType(Map<String,List<String>> params,List<String> allowed) {
+    if (params.containsKey("VALUE")) return params.get("VALUE").getFirst().toLowerCase(Locale.ROOT);
+    if (params.containsKey("ENCODING")) return "binary";
+    return allowed.isEmpty() ? "" : allowed.getFirst();
+  }
+
+  // Query the individual components of compound and list properties. Only TEXT has
+  // backslash escapes. In particular commas inside data URIs are not list delimiters.
+  static List<String> search(Contact.Field field, boolean v4) {
+    var kind = valueType(VCardRules.parameters(field.raw()),types(field.name(),v4));
+    return switch (kind) {
+      case "text","phone-number","" -> decoded(field,false);
+      case "uri" -> List.of(v4 ? field.value().replace("\\,",",") : field.value());
+      default -> List.of(field.value());
+    };
+  }
+
+  private static List<String> decoded(Contact.Field field, boolean strict) {
+    String input = field.value();
+    boolean structured = STRUCTURED.contains(field.name());
+    boolean list = LIST.contains(field.name());
+    if (!strict && !structured && !list && input.indexOf('\\')<0) return List.of(input);
+    var values = new ArrayList<String>();
+    var part = new StringBuilder();
+    for (int i=0; i<input.length(); i++) {
+      char c = input.charAt(i);
+      if (c=='\\') {
+        if (i+1 == input.length()) {
+          if (strict) throw invalid();
+        } else {
+          c = input.charAt(++i);
+          if (c=='n' || c=='N') c='\n';
+          else if (c!='\\' && c!=',' && c!=';') {
+            if (strict) throw invalid();
+            part.append('\\');
+          }
+        }
+      } else if (c==';' && structured || c==',' && list) {
+        if (!strict) values.add(part.toString());
+        part.setLength(0);
+        continue;
+      } else if (c==',' && strict) throw invalid();
+      part.append(c);
+    }
+    values.add(part.toString());
+    return values;
+  }
+
+  // RFC 6350 §4.3 vs RFC 2425 §5.8.4. Syntax checks include disallowed
+  // truncation/reduction combinations. LocalDate supplies leap year and month lengths.
+  private static final String HOUR = "(?:[01][0-9]|2[0-3])";
+  private static final String MIN = "[0-5][0-9]";
+  private static final String SEC = "(?:[0-5][0-9]|60)";
+  private static final Pattern OFFSET4 = Pattern.compile("[+-]"+HOUR+"(?:"+MIN+")?");
+  private static final Pattern OFFSET3 = Pattern.compile("[+-]"+HOUR+":"+MIN);
+  private static final String ZONE = "(?:Z|"+OFFSET4+")?";
+  private static final String CLOCK = HOUR+"(?:"+MIN+"(?:"+SEC+")?)?";
+  private static final Pattern TIME = Pattern.compile(CLOCK+ZONE+"|-"+MIN+"(?:"+SEC+")?|--"+SEC);
+  private static final Pattern NOTRUNC = Pattern.compile(CLOCK+ZONE);
+  private static final Pattern COMPLETE = Pattern.compile(HOUR+MIN+SEC+ZONE);
+  private static final Pattern OLD_TIME = Pattern.compile(HOUR+":?"+MIN+":?"+SEC+
+      "(?:,[0-9]+)?(?:Z|[+-]"+HOUR+":?"+MIN+")?");
+
+  private static void date(String raw, String kind, boolean v4) {
+    int split = raw.indexOf('T');
+    String date = split<0 ? raw : raw.substring(0,split);
+    String time = split<0 ? "" : raw.substring(split+1);
+    boolean stamp = kind.equals("timestamp");
+    if (!v4) {
+      if (!date.matches("[0-9]{4}-?[0-9]{2}-?[0-9]{2}")) throw invalid();
+      date = date.replace("-","");
+      if (kind.equals("date-time") ? !OLD_TIME.matcher(time).matches() : split>=0) throw invalid();
+    } else if (stamp) {
+      if (!COMPLETE.matcher(time).matches()) throw invalid();
+    } else if (split==0 && kind.equals("date-and-or-time")) {
+      if (!TIME.matcher(time).matches()) throw invalid();
+      return;
+    } else {
+      if (split>=0 && (kind.equals("date") || !NOTRUNC.matcher(time).matches())
+          || split<0 && kind.equals("date-time")) throw invalid();
+      if (split<0) {
+        if (date.matches("[0-9]{4}")) return;
+        if (date.matches("[0-9]{4}-[0-9]{2}")) date = date.replace("-","")+"01";
+        if (date.matches("--[0-9]{2}")) date += "01";
+      }
+      if (date.matches("--[0-9]{4}")) date = "2000"+date.substring(2);
+      if (date.matches("---[0-9]{2}")) date = "200001"+date.substring(3);
+    }
+    if (!date.matches("[0-9]{8}")) throw invalid();
+    try {
+      LocalDate.of(Integer.parseInt(date.substring(0,4)),Integer.parseInt(date.substring(4,6)),
+          Integer.parseInt(date.substring(6)));
+    } catch (DateTimeException malformed) { throw invalid(); }
+  }
+}

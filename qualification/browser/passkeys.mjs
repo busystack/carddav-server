@@ -253,7 +253,7 @@ async function resourceLifecycle(basic,digest) {
   const book='/addressbooks/'+id+'/contacts/';
   assert.equal(dav(basic,false,'MKCOL',book,
     '<mkcol xmlns="DAV:"><set><prop><resourcetype><collection/><addressbook xmlns="urn:ietf:params:xml:ns:carddav"/></resourcetype></prop></set></mkcol>').status,201);
-  const card='BEGIN:VCARD\r\nVERSION:4.0\r\nUID:client-1\r\nFN:Renée\r\nEND:VCARD\r\n';
+  const card='BEGIN:VCARD\r\nVERSION:4.0\r\nUID;VALUE=text:client-1\r\nFN:Renée\r\nEND:VCARD\r\n';
   const path=book+'sample.vcf';
   assert.equal(dav(basic,false,'PUT',path,card).status,201);
   const read=dav(digest,true,'GET',path);

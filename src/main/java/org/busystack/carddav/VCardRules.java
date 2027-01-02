@@ -23,14 +23,16 @@ final class VCardRules {
         throw unsupported();
       }
     }
-    if (!"4.0".equals(card.version())) return;
-    var unique = Set.of("KIND", "N", "BDAY", "ANNIVERSARY", "GENDER", "PRODID", "REV");
+    boolean v4 = "4.0".equals(card.version());
+    var unique = Set.of("KIND", "N", "BDAY", "ANNIVERSARY", "GENDER", "PRODID", "REV", "CREATED", "LANGUAGE", "BIRTHPLACE", "DEATHPLACE", "DEATHDATE");
     Map<String,String> alternatives = new HashMap<>();
     Set<String> sources = new HashSet<>();
     Set<String> references = new HashSet<>();
     boolean group = false, members = false;
     for (Field field : card.fields()) {
       var params = parameters(field.raw(), true);
+      VCardValues.validate(field,params,v4);
+      if (!v4) continue;
       for (String pref : params.getOrDefault("PREF", List.of())) {
         if (!pref.matches("[0-9]{1,2}|100") || Integer.parseInt(pref) == 0) throw invalid();
       }
@@ -47,7 +49,7 @@ final class VCardRules {
       if (field.name().equals("CLIENTPIDMAP")) {
         int split = field.value().indexOf(';');
         if (split < 1) throw invalid();
-        sources.add(positive(field.value().substring(0, split)));
+        if (!sources.add(positive(field.value().substring(0, split)))) throw invalid();
         try {
           if (!java.net.URI.create(field.value().substring(split + 1)).isAbsolute()) throw invalid();
         } catch (IllegalArgumentException malformed) {
@@ -88,26 +90,13 @@ final class VCardRules {
     return new DavException(403, card("supported-address-data"));
   }
 
-  private static int components(String value) {
+  static int components(String value) {
     int count = 1;
     for (int i = 0; i < value.length(); ++i) {
       if (value.charAt(i) == '\\') ++i;
       else if (value.charAt(i) == ';') ++count;
     }
     return count;
-  }
-
-  // Stop before conversion if the target format cannot carry the source semantics.
-  static void requireRepresentable(Contact source, String target) {
-    if (!"3.0".equals(target) || !"4.0".equals(source.version())) return;
-    for (Field field : source.fields()) {
-      if (field.name().equals("JSPROP") || parameters(field.raw()).containsKey("JSCOMPS")
-          || field.name().equals("MEMBER")
-          || field.name().equals("KIND") && !field.value().equalsIgnoreCase("individual")
-          || field.name().equals("N") && components(field.value()) > 5
-          || field.name().equals("ADR") && components(field.value()) > 7)
-        throw conversion();
-    }
   }
 
   static DavException conversion() {
@@ -152,8 +141,10 @@ final class VCardRules {
         if (value.contains("\"")) throw invalid();
         if (admission && (name.equals("JSPTR") || name.equals("JSCOMPS"))
             && (i == start || raw.charAt(start) != '"')) throw invalid();
-        result.computeIfAbsent(name, ignored -> new ArrayList<>()).add(
-            value.replace("^^","\0").replace("^'","\"").replace("^n","\n").replace('\0','^'));
+        var values = result.computeIfAbsent(name, ignored -> new ArrayList<>());
+        String decoded = value.replace("^^","\0").replace("^'","\"").replace("^n","\n").replace('\0','^');
+        if (name.equals("TYPE")) values.addAll(Arrays.asList(decoded.split(",",-1)));
+        else values.add(decoded);
         if (c == ';') name = null;
         start = i + 1;
       }

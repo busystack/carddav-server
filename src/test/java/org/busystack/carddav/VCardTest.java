@@ -1,0 +1,129 @@
+package org.busystack.carddav;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.assertj.core.api.Assertions.*;
+
+import java.util.List;
+import org.busystack.dav.protocol.DavException;
+import org.busystack.dav.protocol.DavXml;
+import org.junit.jupiter.api.Test;
+
+class VCardTest {
+  static byte[] source(String version, String extra) {
+    return ("BEGIN:VCARD\r\nVERSION:"+version+"\r\nUID:urn:uuid:probe\r\nFN:Family\\, Given\r\n"
+        +"N:Family;Given;;;\r\n"+extra+"\r\nEND:VCARD\r\n").getBytes(UTF_8);
+  }
+
+  static Contact valid(String version, String extra) {
+    var contact = Contact.parse(source(version,extra));
+    VCardRules.admit(contact,null);
+    return contact;
+  }
+
+  @Test void mapsSharedFieldsAndPreservesMultiplicityAndExtensions() {
+    String repeated="one.EMAIL;TYPE=home,voice;X-TAG=\"one,two\":one@example.org\r\n"
+        +"two.EMAIL;TYPE=work:two@example.org\r\nX-PROJECT;X-TEAM=A:Keeping\\, values";
+    String v4 = new String(ContactQuery.convert(source("3.0",repeated+
+        "\r\nBDAY:2000-02-29\r\nREV:1995-10-31T22:27:10Z\r\nTEL;TYPE=home,PREF:123"),"4.0"),UTF_8);
+    assertThat(v4).contains("VERSION:4.0","FN:Family\\, Given","N:Family;Given;;;",
+        "one.EMAIL;X-TAG=\"one,two\";TYPE=home,voice:one@example.org","two.EMAIL;TYPE=work:two@example.org",
+        "X-PROJECT;X-TEAM=A:Keeping\\, values","BDAY:20000229","REV:19951031T222710Z","TEL;PREF=1;TYPE=home:123");
+    String v3 = new String(ContactQuery.convert(v4.getBytes(UTF_8),"3.0"),UTF_8);
+    assertThat(v3).contains("VERSION:3.0","TEL;TYPE=PREF,home:123","UID:urn:uuid:probe",
+        "one.EMAIL;X-TAG=\"one,two\";TYPE=home,voice:one@example.org",
+        "two.EMAIL;TYPE=work:two@example.org","X-PROJECT;X-TEAM=A:Keeping\\, values");
+  }
+
+  @Test void validButUnrepresentableFieldsFailClosed() {
+    for (var extra : List.of("CLASS:PRIVATE","AGENT;VALUE=uri:mailto:a@example.com",
+        "PHOTO;TYPE=JPEG;ENCODING=b:QUJD","MAILER:Example"))
+      failure("3.0",extra,"4.0");
+    for (var extra : List.of("EMAIL;PID=1.1:one@example.org\r\nCLIENTPIDMAP:1;urn:uuid:source",
+        "EMAIL;PREF=7:a@b","ITEM.ORG;ALTID=1:Acme","RELATED:urn:a","BDAY:---03",
+        "TEL;VALUE=uri:tel:+123;ext=42","ADR:;;Street;City;;;Country;;;;;;;;;;;"))
+      failure("4.0",extra,"3.0");
+  }
+
+  private static void failure(String version,String extra,String target) {
+    valid(version,extra);
+    var content = source(version,extra);
+    assertThat(ContactQuery.convert(content,version)).isEqualTo(content);
+    assertThatThrownBy(()->ContactQuery.convert(content,target)).isInstanceOfSatisfying(DavException.class,e->{
+      assertThat(e.status()).isEqualTo(415);
+      assertThat(e.condition()).isEqualTo(Contact.card("supported-address-data-conversion"));
+    });
+  }
+
+  @Test void uidTypeIsExplicitForNonUriIdentifiersAndOldBytesStayReadable() {
+    byte[] legacy=source("4.0","X-OLD:kept");
+    var wire=new String(legacy,UTF_8).replace("UID:urn:uuid:probe","UID:client-1");
+    Contact previous=Contact.parse(wire.getBytes(UTF_8));
+    assertThat(previous.uid()).isEqualTo("client-1");
+    assertThatThrownBy(()->VCardRules.admit(previous,null)).isInstanceOf(DavException.class);
+    Contact explicit=Contact.parse(wire.replace("UID:","UID;VALUE=text:").getBytes(UTF_8));
+    VCardRules.admit(explicit,null);
+    assertThat(explicit.uid()).isEqualTo(previous.uid());
+    byte[] fromV3=source("3.0","X-OLD:kept");
+    byte[] converted=ContactQuery.convert(fromV3,"4.0");
+    assertThat(Contact.parse(converted).uid()).isEqualTo(Contact.parse(fromV3).uid());
+  }
+
+  @Test void recognizedValuesMustMatchTheirDeclaredOrDefaultType() {
+    for (var extra : List.of("BDAY:not-a-date","REV:not-a-timestamp","REV:20240101",
+        "REV:20240229T1122Z","CREATED:20240101T150060+2430","BDAY:20230229",
+        "BDAY:--0230","BDAY:---32","BDAY:1994-12-12","BDAY:1994-12T12",
+        "BDAY:T--31Z","BDAY:T2499","BDAY;VALUE=text;CALSCALE=gregorian:circa 1900",
+        "ANNIVERSARY;VALUE=date:20210101","BDAY;VALUE=text;VALUE=date:1992",
+        "NOTE;VALUE=uri:mailto:x","NOTE:bad\\escape","URL:relative","PHOTO:not an URI",
+        "EMAIL;PREF=1;PREF=2:user@example.org","TZ;VALUE=utc-offset:+0460",
+        "LANG:en_US","GENDER:X;test","TEL;VALUE=uri:12345","NOTE;CHARSET=UTF-8:hello"))
+      invalid("4.0",extra);
+    for (var extra : List.of("BDAY:2021-02-29","BDAY;VALUE=date-time:20210101",
+        "REV:20240229T12:00:zz","PHOTO;ENCODING=b:--","BDAY;VALUE=text:yesterday"))
+      invalid("3.0",extra);
+    for (var extra : List.of("BDAY;VALUE=text:circa 1900","BDAY:20240229","ANNIVERSARY:--0229",
+        "BDAY:---31","BDAY:T-2231","GEO:geo:37.386013\\,-122.082932","PHOTO:data:image/png;base64\\,QUJD","BDAY:--02","BDAY:1994-12","BDAY:1994",
+        "BDAY:--1231T21-06","REV:20240229T235959-0100","REV:19951031T222710Z",
+        "CREATED:20240229T112233","PHOTO:data:image/png;base64,iVBORw0KGgo=",
+        "X-OPAQUE;X-TEST=\"a:b\":a\\v","LANG:zh-Hant","GENDER:;No comment"))
+      valid("4.0",extra);
+    for (var extra : List.of("BDAY:1953-10-15T23:10:00Z","REV:1997-11-15",
+        "REV;VALUE=date:1997-11-15","PHOTO;ENCODING=b:QUJD")) valid("3.0",extra);
+  }
+
+  private static void invalid(String version,String extra) {
+    assertThatThrownBy(()->valid(version,extra)).as(extra).isInstanceOfSatisfying(DavException.class,e->{
+      assertThat(e.status()).isEqualTo(403);
+      assertThat(e.condition()).isEqualTo(Contact.card("valid-address-data"));
+    });
+  }
+
+  @Test void textEscapesAndDelimitersAreDistinctAndNegationCoversTheList() {
+    var card=valid("4.0","NOTE:line1\\nline2\\\\back\r\nCATEGORIES:A\\,B,C\r\n"
+        +"ORG:Friends\\; Fam\r\n ily;Division\r\nPHOTO:data:image/png;base64,QUJD\r\n"
+        +"item.EMAIL;TYPE=\"home,voice\":a@b\r\nX-UNICODE:\uD801\uDC28");
+    assertThat(query(card,"FN","Family, Given",false)).isTrue();
+    assertThat(query(card,"NOTE","line1\nline2\\back",false)).isTrue();
+    assertThat(query(card,"ORG","Friends; Family",false)).isTrue();
+    assertThat(query(card,"ORG","Division",false)).isTrue();
+    assertThat(query(card,"CATEGORIES","A,B",false)).isTrue();
+    assertThat(query(card,"CATEGORIES","A",false)).isFalse();
+    assertThat(query(card,"CATEGORIES","C",true)).isFalse();
+    assertThat(query(card,"CATEGORIES","B",true)).isTrue();
+    assertThat(query(card,"PHOTO","data:image/png;base64,QUJD",false)).isTrue();
+    assertThat(query(card,"PHOTO","QUJD",false)).isFalse();
+    assertThat(query(card,"X-UNICODE","\uD801\uDC00",false)).isTrue();
+    assertThat(VCardRules.parameters("item.EMAIL;TYPE=\"home,voice\"").get("TYPE"))
+        .containsExactly("home","voice");
+  }
+
+  private static boolean query(Contact card, String name, String value, boolean negate) {
+    String hint="<x:hint><prop-filter name='IGNORE'/></x:hint>";
+    String filter="<filter xmlns='"+Contact.NS+"' xmlns:x='urn:example' test='allof'>"
+        +hint+"<prop-filter name='"+name+"'>"+hint+"<text-match match-type='equals' negate-condition='"
+        +(negate?"yes":"no")+"'>"+value+"</text-match></prop-filter></filter>";
+    var query=DavXml.parse(filter.getBytes(UTF_8));
+    ContactQuery.validate(query);
+    return ContactQuery.matches(query,card);
+  }
+}

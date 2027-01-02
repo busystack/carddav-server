@@ -4,8 +4,6 @@ import static org.busystack.carddav.Contact.NS;
 import static org.busystack.carddav.Contact.card;
 import static org.busystack.dav.protocol.DavXml.*;
 
-import ezvcard.Ezvcard;
-import ezvcard.VCardVersion;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import org.busystack.dav.protocol.DavException;
@@ -26,9 +24,10 @@ final class ContactQuery {
     if (!List.of("3.0","4.0").contains(version)
         || selection.hasAttribute("content-type")&&!"text/vcard".equalsIgnoreCase(selection.getAttribute("content-type")))
       throw new DavException(403,card("supported-address-data"));
-    for (var item : children(selection)) {
-      if (!children(item).isEmpty()) throw new DavException(400, null);
-      if (is(item, NS, "allprop") && children(selection).size() == 1) continue;
+    var selectors = commands(selection);
+    for (var item : selectors) {
+      if (!commands(item).isEmpty()) throw new DavException(400, null);
+      if (is(item, NS, "allprop") && selectors.size() == 1) continue;
       if (!is(item, NS, "prop") || item.getAttribute("name").isBlank()
           || item.hasAttribute("novalue") && !Set.of("yes", "no").contains(item.getAttribute("novalue")))
         throw new DavException(400, null);
@@ -66,20 +65,7 @@ final class ContactQuery {
   }
 
   static byte[] convert(byte[] content,String version){
-    try{
-      VCardRules.requireRepresentable(Contact.parse(content), version);
-      var model=Ezvcard.parse(new String(content,StandardCharsets.UTF_8)).first();
-      if(version.equals("3.0")&&model.getStructuredName()==null)
-        model.setStructuredName(new ezvcard.property.StructuredName());
-      var rendered=Ezvcard.write(model).prodId(false).version(version.equals("3.0")?
-          VCardVersion.V3_0:VCardVersion.V4_0).go().getBytes(StandardCharsets.UTF_8);
-      var result=Contact.parse(rendered);
-      if(!result.version().equals(version)||!result.uid().equals(model.getUid().getValue()))
-        throw new IllegalArgumentException("Conversion lost identity");
-      return rendered;
-    }catch(IllegalArgumentException|DavException invalid){
-      throw VCardRules.conversion();
-    }
+    return VCardConversion.convert(content,version);
   }
 
   static String tag(byte[] bytes){
@@ -108,21 +94,31 @@ final class ContactQuery {
     return result.append("END:VCARD\r\n").toString();
   }
 
+  // RFC 4918 §17. Foreign extension subtrees do not participate in grammar or matching.
+  private static final Set<String> COMMANDS = Set.of("addressbook-query","addressbook-multiget",
+      "address-data","allprop","prop","filter","prop-filter","param-filter","text-match",
+      "is-not-defined","limit","nresults");
+
+  private static List<Element> commands(Element parent) {
+    return children(parent).stream()
+        .filter(e -> NS.equals(e.getNamespaceURI()) && COMMANDS.contains(e.getLocalName())).toList();
+  }
+
   // Validate even filters that happen to have no candidate fields in this collection.
   static void validate(Element filter){
     combine(filter,List.of());
-    for(var prop:children(filter)){
+    for(var prop:commands(filter)){
       if(!is(prop,NS,"prop-filter")||prop.getAttribute("name").isBlank())throw invalid();
       combine(prop,List.of());
-      for(var item:children(prop)){
-        if(is(item,NS,"text-match"))textMatch(item,"");
+      for(var item:commands(prop)){
+        if(is(item,NS,"text-match"))textMatch(item,List.of(""));
         else if(is(item,NS,"is-not-defined")){
-          if(children(prop).size()!=1||!children(item).isEmpty())throw invalid();
+          if(commands(prop).size()!=1||!commands(item).isEmpty())throw invalid();
         }else if(is(item,NS,"param-filter")){
-          if(item.getAttribute("name").isBlank()||children(item).size()>1)throw invalid();
-          for(var parameter:children(item)){
-            if(is(parameter,NS,"text-match"))textMatch(parameter,"");
-            else if(!is(parameter,NS,"is-not-defined")||!children(parameter).isEmpty())throw invalid();
+          if(item.getAttribute("name").isBlank()||commands(item).size()>1)throw invalid();
+          for(var parameter:commands(item)){
+            if(is(parameter,NS,"text-match"))textMatch(parameter,List.of(""));
+            else if(!is(parameter,NS,"is-not-defined")||!commands(parameter).isEmpty())throw invalid();
           }
         }else throw invalid();
       }
@@ -131,28 +127,28 @@ final class ContactQuery {
 
   static boolean matches(Element filter,Contact contact){
     List<Boolean> values=new ArrayList<>();
-    for(var property:children(filter)){
+    for(var property:commands(filter)){
       if(!is(property,NS,"prop-filter")||property.getAttribute("name").isEmpty())throw invalid();
       var fields=contact.fields().stream().filter(field->field.matches(property.getAttribute("name"))).toList();
       if(child(property,NS,"is-not-defined")!=null){
-        if(children(property).size()!=1)throw invalid();
+        if(commands(property).size()!=1)throw invalid();
         values.add(fields.isEmpty());
-      } else values.add(fields.stream().anyMatch(f->matchesProperty(property,f)));
+      } else values.add(fields.stream().anyMatch(f->matchesProperty(property,f,contact.version().equals("4.0"))));
     }
     return combine(filter,values);
   }
 
-  private static boolean matchesProperty(Element property,Contact.Field field){
+  private static boolean matchesProperty(Element property,Contact.Field field,boolean v4){
     var values=new ArrayList<Boolean>();
-    for(var part:children(property)){
-      if(is(part,NS,"text-match"))values.add(textMatch(part,field.value()));
+    for(var part:commands(property)){
+      if(is(part,NS,"text-match"))values.add(textMatch(part,VCardValues.search(field,v4)));
       else if(is(part,NS,"param-filter")){
         String name=part.getAttribute("name");
         if(name.isBlank())throw invalid();
         var parameters=VCardRules.parameters(field.raw()).getOrDefault(name.toUpperCase(Locale.ROOT),List.of());
         var match=child(part,NS,"text-match");
         if(child(part,NS,"is-not-defined")!=null)values.add(parameters.isEmpty());
-        else values.add(match==null?!parameters.isEmpty():parameters.stream().anyMatch(v->textMatch(match,v)));
+        else values.add(match==null?!parameters.isEmpty():!parameters.isEmpty() && textMatch(match,parameters));
       } else throw invalid();
     }
     return combine(property,values);
@@ -166,18 +162,17 @@ final class ContactQuery {
     };
   }
 
-  private static boolean textMatch(Element op,String raw) {
-    if (!children(op).isEmpty()) throw invalid();
+  private static boolean textMatch(Element op,List<String> values) {
+    if (!commands(op).isEmpty()) throw invalid();
     String collation=op.getAttribute("collation");
-    String target=Contact.collate(raw,collation);
     String value=Contact.collate(scalarText(op),collation);
-    boolean matches=switch(op.getAttribute("match-type")){
+    boolean matches=values.stream().map(raw->Contact.collate(raw,collation)).anyMatch(target->switch(op.getAttribute("match-type")){
       case "","contains" -> target.contains(value);
       case "equals" -> target.equals(value);
       case "starts-with" -> target.startsWith(value);
       case "ends-with" -> target.endsWith(value);
       default -> throw invalid();
-    };
+    });
     return switch(op.getAttribute("negate-condition")){
       case "","no" -> matches;
       case "yes" -> !matches;
