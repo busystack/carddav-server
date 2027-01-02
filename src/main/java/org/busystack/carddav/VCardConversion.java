@@ -50,7 +50,7 @@ final class VCardConversion {
   private static String map(Contact.Field field, boolean to4) {
     var name = field.name();
     var value = field.value();
-    var params = VCardRules.parameters(field.raw());
+    var params = VCardRules.parameters(field.raw(),!to4);
     if (to4 && field.raw().contains("^")) throw conversion();
     if (!COMMON.contains(name) && !name.startsWith("X-")) throw conversion();
     // No v3 representation for extended components, ALTID, PID references, JSContact
@@ -77,7 +77,7 @@ final class VCardConversion {
         case "PREF" -> {
           if (to4 || !values.equals(List.of("1"))
               || !Set.of("ADR","TEL","EMAIL").contains(name)) throw conversion();
-          types.add("PREF");
+          // Add PREF last, as required by the v3 EMAIL grammar.
         }
         case "LANGUAGE" -> append(head,key,values);
         default -> {
@@ -85,6 +85,11 @@ final class VCardConversion {
           append(head,key,values);
         }
       }
+    }
+    if (!to4 && name.equals("EMAIL") && types.size()>1) throw conversion();
+    if (!to4 && params.containsKey("PREF")) {
+      if (name.equals("EMAIL") && types.isEmpty()) types.add("internet");
+      types.add("PREF");
     }
     if (!types.isEmpty()) append(head,"TYPE",types);
     String type = params.getOrDefault("VALUE",List.of("")).getFirst().toLowerCase(Locale.ROOT);
@@ -122,7 +127,24 @@ final class VCardConversion {
         || Set.of("URL","SOURCE","IMPP","FBURL","CALADRURI","CALURI").contains(name))) {
       value = to4 ? value.replace(",", "\\,") : value.replace("\\,", ",");
     }
+    if (!to4 && !Set.of("N","ADR","ORG").contains(name)
+        && (type.equals("text") || type.isEmpty() && Set.of("FN","NICKNAME","EMAIL","TITLE",
+            "ROLE","CATEGORIES","NOTE","PRODID","TEL").contains(name)))
+      value = escapeSemicolons(value);
     return head + ":" + value;
+  }
+
+  // RFC 2426 §2.3 requires even unstructured text to escape semicolons. Preserve
+  // existing escape pairs, including a literal backslash immediately before a delimiter.
+  private static String escapeSemicolons(String value) {
+    var result = new StringBuilder();
+    for (int i=0; i<value.length(); i++) {
+      char c = value.charAt(i);
+      if (c==';') result.append('\\');
+      result.append(c);
+      if (c=='\\' && i+1<value.length()) result.append(value.charAt(++i));
+    }
+    return result.toString();
   }
 
   private static void append(StringBuilder head, String key, List<String> values) {

@@ -30,7 +30,7 @@ final class VCardRules {
     Set<String> references = new HashSet<>();
     boolean group = false, members = false;
     for (Field field : card.fields()) {
-      var params = parameters(field.raw(), true);
+      var params = parameters(field.raw(), v4, true);
       VCardValues.validate(field,params,v4);
       if (!v4) continue;
       for (String pref : params.getOrDefault("PREF", List.of())) {
@@ -110,12 +110,12 @@ final class VCardRules {
     return value;
   }
 
-  /** Delimiters inside quoted parameter values are data. Decode RFC 6868 after splitting. */
-  static Map<String,List<String>> parameters(String raw) {
-    return parameters(raw, false);
+  /** Delimiters inside quoted parameter values are data. Only v4 uses RFC 6868 escaping. */
+  static Map<String,List<String>> parameters(String raw, boolean v4) {
+    return parameters(raw, v4, false);
   }
 
-  private static Map<String,List<String>> parameters(String raw, boolean admission) {
+  private static Map<String,List<String>> parameters(String raw, boolean v4, boolean admission) {
     int first = raw.indexOf(';');
     if (first == -1) return Map.of();
     Map<String,List<String>> result = new HashMap<>();
@@ -142,7 +142,7 @@ final class VCardRules {
         if (admission && (name.equals("JSPTR") || name.equals("JSCOMPS"))
             && (i == start || raw.charAt(start) != '"')) throw invalid();
         var values = result.computeIfAbsent(name, ignored -> new ArrayList<>());
-        String decoded = value.replace("^^","\0").replace("^'","\"").replace("^n","\n").replace('\0','^');
+        String decoded = !v4 ? value : value.replace("^^","\0").replace("^'","\"").replace("^n","\n").replace('\0','^');
         if (name.equals("TYPE")) values.addAll(Arrays.asList(decoded.split(",",-1)));
         else values.add(decoded);
         if (c == ';') name = null;

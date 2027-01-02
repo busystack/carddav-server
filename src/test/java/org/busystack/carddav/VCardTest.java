@@ -21,16 +21,16 @@ class VCardTest {
   }
 
   @Test void mapsSharedFieldsAndPreservesMultiplicityAndExtensions() {
-    String repeated="one.EMAIL;TYPE=home,voice;X-TAG=\"one,two\":one@example.org\r\n"
+    String repeated="one.EMAIL;TYPE=home;X-TAG=\"one,two\":one@example.org\r\n"
         +"two.EMAIL;TYPE=work:two@example.org\r\nX-PROJECT;X-TEAM=A:Keeping\\, values";
     String v4 = new String(ContactQuery.convert(source("3.0",repeated+
         "\r\nBDAY:2000-02-29\r\nREV:1995-10-31T22:27:10Z\r\nTEL;TYPE=home,PREF:123"),"4.0"),UTF_8);
     assertThat(v4).contains("VERSION:4.0","FN:Family\\, Given","N:Family;Given;;;",
-        "one.EMAIL;X-TAG=\"one,two\";TYPE=home,voice:one@example.org","two.EMAIL;TYPE=work:two@example.org",
+        "one.EMAIL;X-TAG=\"one,two\";TYPE=home:one@example.org","two.EMAIL;TYPE=work:two@example.org",
         "X-PROJECT;X-TEAM=A:Keeping\\, values","BDAY:20000229","REV:19951031T222710Z","TEL;PREF=1;TYPE=home:123");
     String v3 = new String(ContactQuery.convert(v4.getBytes(UTF_8),"3.0"),UTF_8);
-    assertThat(v3).contains("VERSION:3.0","TEL;TYPE=PREF,home:123","UID:urn:uuid:probe",
-        "one.EMAIL;X-TAG=\"one,two\";TYPE=home,voice:one@example.org",
+    assertThat(v3).contains("VERSION:3.0","TEL;TYPE=home,PREF:123","UID:urn:uuid:probe",
+        "one.EMAIL;X-TAG=\"one,two\";TYPE=home:one@example.org",
         "two.EMAIL;TYPE=work:two@example.org","X-PROJECT;X-TEAM=A:Keeping\\, values");
   }
 
@@ -98,10 +98,39 @@ class VCardTest {
     });
   }
 
+  @Test void parameterEscapingAndTypeScopeDependOnVersion() {
+    var v3=valid("3.0","NOTE;X-TAG=abc^nxyz:one");
+    var v4=valid("4.0","NOTE;X-TAG=abc^nxyz:one");
+    var filter="<filter xmlns='"+Contact.NS+"'><prop-filter name='NOTE'><param-filter name='X-TAG'>"
+        +"<text-match match-type='equals'>abc^nxyz</text-match></param-filter></prop-filter></filter>";
+    var literal=DavXml.parse(filter.getBytes(UTF_8));
+    var escaped=DavXml.parse(filter.replace("^n","&#10;").getBytes(UTF_8));
+    assertThat(ContactQuery.matches(literal,v3)).isTrue();
+    assertThat(ContactQuery.matches(literal,v4)).isFalse();
+    assertThat(ContactQuery.matches(escaped,v3)).isFalse();
+    assertThat(ContactQuery.matches(escaped,v4)).isTrue();
+    valid("4.0","TEL;TYPE=home,voice:123\r\nRELATED;TYPE=friend:urn:uuid:one");
+    invalid("4.0","EMAIL;TYPE=home,Voice:user@example.org");
+    invalid("4.0","TEL;TYPE=FRIEND:123");
+    invalid("4.0","BDAY;TYPE=home:19960415");
+    invalid("4.0","REV;TYPE=home:20241212T121212Z");
+  }
+
+  @Test void v3ConvertsTextEscapesAndEmailPreferences() {
+    invalid("3.0","NOTE:A;B");
+    valid("3.0","NOTE:A\\;B");
+    failure("4.0","EMAIL;TYPE=home,work:a@b","3.0");
+    var source=source("4.0","NOTE:A;B\\;C\\\\;D\r\nEMAIL;PREF=1;TYPE=home:a@b\r\nEMAIL;PREF=1:c@d");
+    var converted=ContactQuery.convert(source,"3.0");
+    assertThat(new String(converted,UTF_8)).contains("NOTE:A\\;B\\;C\\\\\\;D",
+        "EMAIL;TYPE=home,PREF:a@b","EMAIL;TYPE=internet,PREF:c@d");
+    assertThat(query(Contact.parse(converted),"NOTE","A;B;C\\;D",false)).isTrue();
+  }
+
   @Test void textEscapesAndDelimitersAreDistinctAndNegationCoversTheList() {
     var card=valid("4.0","NOTE:line1\\nline2\\\\back\r\nCATEGORIES:A\\,B,C\r\n"
         +"ORG:Friends\\; Fam\r\n ily;Division\r\nPHOTO:data:image/png;base64,QUJD\r\n"
-        +"item.EMAIL;TYPE=\"home,voice\":a@b\r\nX-UNICODE:\uD801\uDC28");
+        +"item.EMAIL;TYPE=\"home,work\":a@b\r\nX-UNICODE:\uD801\uDC28");
     assertThat(query(card,"FN","Family, Given",false)).isTrue();
     assertThat(query(card,"NOTE","line1\nline2\\back",false)).isTrue();
     assertThat(query(card,"ORG","Friends; Family",false)).isTrue();
@@ -113,8 +142,8 @@ class VCardTest {
     assertThat(query(card,"PHOTO","data:image/png;base64,QUJD",false)).isTrue();
     assertThat(query(card,"PHOTO","QUJD",false)).isFalse();
     assertThat(query(card,"X-UNICODE","\uD801\uDC00",false)).isTrue();
-    assertThat(VCardRules.parameters("item.EMAIL;TYPE=\"home,voice\"").get("TYPE"))
-        .containsExactly("home","voice");
+    assertThat(VCardRules.parameters("item.EMAIL;TYPE=\"home,work\"",true).get("TYPE"))
+        .containsExactly("home","work");
   }
 
   private static boolean query(Contact card, String name, String value, boolean negate) {

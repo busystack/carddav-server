@@ -291,13 +291,7 @@ class AddressBooks {
             || !Set.of("0", "1", "infinity").contains(depth)
             || is(query, NS, "addressbook-multiget") && !depth.equals("0"))
           throw new DavException(400, null);
-        var selected = child(query, DAV, "prop");
-        if (children(query).stream().filter(e -> is(e,DAV,"prop") || is(e,DAV,"allprop")
-            || is(e,DAV,"propname")).count()>1) throw new DavException(400,null);
-        if (selected != null) {
-          var data=child(selected,NS,"address-data");
-          if(data!=null) ContactQuery.version(data);
-        }
+        ContactQuery.validateReport(query);
       }
       return report(owner,book,existing,query,depth);
     }
@@ -500,8 +494,7 @@ class AddressBooks {
     if(req.getMethod().equals("PROPFIND")){
       if(depth.size()!=1||!Set.of("0","1").contains(depth.getFirst()))
         throw new DavException(403,d("propfind-finite-depth"));
-      var request=body.length==0?null:parse(body);
-      if(request!=null&&!is(request,DAV,"propfind"))throw new DavException(400,null);
+      var request=propfind(body);
       var response=add(document(),d("multistatus"));
       directory.describe(response,id,request,ExpandProperty.depth(depth));
       return new Reply(207,response);
@@ -595,11 +588,28 @@ class AddressBooks {
     walk(parent,actor,path,book,entry,props,0);
   }
 
+  // RFC 4918 §14.20 and Appendix A.3. Only a missing body implicitly requests allprop.
+  private static Element propfind(byte[] body) {
+    if(body.length==0) return null;
+    var request=parse(body);
+    if(!is(request,DAV,"propfind"))throw new DavException(400,null);
+    var parts=children(request,DAV,"prop","allprop","propname","include");
+    if (!scalarText(request).isBlank() || !(parts.size()==1 && !is(parts.getFirst(),DAV,"include")
+        || parts.size()==2 && child(request,DAV,"allprop")!=null && child(request,DAV,"include")!=null))
+      throw new DavException(400,null);
+    for (var part:parts) {
+      if (!scalarText(part).isBlank()) throw new DavException(400,null);
+      if (is(part,DAV,"prop") || is(part,DAV,"include"))
+        for (var property:children(part))
+          if (!scalarText(property).isBlank()) throw new DavException(400,null);
+    }
+    return request;
+  }
+
   private Reply properties(HttpServletRequest req,byte[] body,UUID owner,List<String> path,Book book,Entry entry){
     String depth=req.getHeader("Depth");
     if(Collections.list(req.getHeaders("Depth")).size()!=1 || !List.of("0","1").contains(depth==null?"":depth)) throw new DavException(403,d("propfind-finite-depth"));
-    Element request=body.length==0?null:parse(body);
-    if(request!=null && !is(request,DAV,"propfind"))throw new DavException(400,null);
+    var request=propfind(body);
     var root=add(document(),d("multistatus"));
     walk(root,owner,path,book,entry,request,Integer.parseInt(depth));
     return new Reply(207,root);

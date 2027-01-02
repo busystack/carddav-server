@@ -21,6 +21,14 @@ final class VCardValues {
   private static final Set<String> STRUCTURED = Set.of("N","ADR","ORG","GENDER");
   private static final Set<String> LIST = Set.of("N","ADR","NICKNAME","CATEGORIES");
 
+  // RFC 6350 §§5.6, 6.4.1 and 6.6.6. Other specifications may add typed properties.
+  private static final Set<String> NO_TYPE = Set.of("BEGIN","END","SOURCE","KIND","XML","N",
+      "BDAY","ANNIVERSARY","GENDER","MEMBER","PRODID","REV","UID","CLIENTPIDMAP","VERSION");
+  private static final Set<String> TEL_TYPES = Set.of("text","voice","fax","cell","video","pager","textphone");
+  private static final Set<String> RELATED_TYPES = Set.of("contact","acquaintance","friend","met",
+      "co-worker","colleague","co-resident","neighbor","child","parent","sibling","spouse","kin",
+      "muse","crush","date","sweetheart","me","agent","emergency");
+
   // The first type in each row is the default. Unregistered extensions remain opaque
   // unless the sender identifies the value type.
   private static List<String> types(String name, boolean v4) {
@@ -71,8 +79,14 @@ final class VCardValues {
       if (kind.equals("date-and-or-time")) throw invalid();
       language(params.get("LANGUAGE").getFirst());
     }
-    for (String token : params.getOrDefault("TYPE",List.of()))
+    for (String token : params.getOrDefault("TYPE",List.of())) {
       if (!token.matches("[A-Za-z0-9-]+")) throw invalid();
+      var type = token.toLowerCase(Locale.ROOT);
+      if (v4 && (NO_TYPE.contains(name) || type.equals("pref")
+          || TEL_TYPES.contains(type) && !name.equals("TEL")
+          || RELATED_TYPES.contains(type) && !name.equals("RELATED")
+          || (type.equals("billing") || type.equals("delivery")) && !name.equals("ADR"))) throw invalid();
+    }
 
     if (!v4) {
       if (name.equals("N") && VCardRules.components(raw)>5
@@ -106,7 +120,7 @@ final class VCardValues {
       }
       case "text" -> {
         if (params.containsKey("ENCODING")) throw invalid();
-        decoded(field,true);
+        decoded(field,true,v4);
       }
     }
   }
@@ -125,15 +139,15 @@ final class VCardValues {
   // Query the individual components of compound and list properties. Only TEXT has
   // backslash escapes. In particular commas inside data URIs are not list delimiters.
   static List<String> search(Contact.Field field, boolean v4) {
-    var kind = valueType(VCardRules.parameters(field.raw()),types(field.name(),v4));
+    var kind = valueType(VCardRules.parameters(field.raw(),v4),types(field.name(),v4));
     return switch (kind) {
-      case "text","phone-number","" -> decoded(field,false);
+      case "text","phone-number","" -> decoded(field,false,v4);
       case "uri" -> List.of(v4 ? field.value().replace("\\,",",") : field.value());
       default -> List.of(field.value());
     };
   }
 
-  private static List<String> decoded(Contact.Field field, boolean strict) {
+  private static List<String> decoded(Contact.Field field, boolean strict, boolean v4) {
     String input = field.value();
     boolean structured = STRUCTURED.contains(field.name());
     boolean list = LIST.contains(field.name());
@@ -157,7 +171,7 @@ final class VCardValues {
         if (!strict) values.add(part.toString());
         part.setLength(0);
         continue;
-      } else if (c==',' && strict) throw invalid();
+      } else if (strict && (c==',' || c==';' && !v4)) throw invalid();
       part.append(c);
     }
     values.add(part.toString());

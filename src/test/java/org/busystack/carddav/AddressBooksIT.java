@@ -335,7 +335,7 @@ class AddressBooksIT {
         "FN:Åsa Ångström\r\nN;JSCOMPS=\";1;0\":Ångström;Åsa;;;;;\r\n"
         +"ADR:;;54321 Oak St;Reston;;;;;;;Oak St;54321;;;;;;\r\n"
         +"PRONOUNS;LANGUAGE=en:she/her\r\n"
-        +"item1.EMAIL;TYPE=work,voice:work@example.org\r\n"
+        +"item1.EMAIL;TYPE=work,x-office:work@example.org\r\n"
         +"item2.EMAIL;TYPE=home:personal@example.org\r\n"
         +"item1.X-EXTRA;X-LABEL=\"A^^B^'C^nD^x^N\":Snow\r\n 雪\r\n"
         +"PHOTO:data:image/png;base64,iVBORw0KGgo=");
@@ -736,7 +736,7 @@ class AddressBooksIT {
     var book=home+"filter/";
     createBook(book);
     var value=contact("typed").replace("FN:Test","FN:Family\\, Given\r\nNOTE:one\\ntwo\r\n"
-        +"item.EMAIL;TYPE=\"home,voice\":a@b");
+        +"item.EMAIL;TYPE=\"home,work\":a@b");
     assertThat(sendAs("PUT",book+"typed.vcf",value,aliceAuth).statusCode()).isEqualTo(201);
     String hint="<x:hint><prop-filter name='MISSING'/></x:hint>";
     String query="<addressbook-query xmlns='"+Contact.NS+"' xmlns:D='DAV:' xmlns:x='urn:test'>"
@@ -745,7 +745,7 @@ class AddressBooksIT {
         +"<text-match match-type='equals'>Family, Given</text-match></prop-filter>"
         +"<prop-filter name='NOTE'><text-match match-type='equals'>one&#10;two</text-match></prop-filter>"
         +"<prop-filter name='EMAIL'><param-filter name='type'>"+hint
-        +"<text-match match-type='equals'>voice</text-match></param-filter></prop-filter>"
+        +"<text-match match-type='equals'>work</text-match></param-filter></prop-filter>"
         +"</filter></addressbook-query>";
     var result=sendAs("REPORT",book,query,aliceAuth,"Depth","1");
     assertThat(result.statusCode()).isEqualTo(207);
@@ -754,6 +754,31 @@ class AddressBooksIT {
         aliceAuth,"Depth","1").body()).contains("supported-filter");
     assertThat(sendAs("REPORT",book,query.replace("</address-data>","<allprop/></address-data>"),
         aliceAuth,"Depth","1").statusCode()).isEqualTo(400);
+  }
+
+  @Test
+  void selectorsRequireOneFormAndIgnoreOrderingAndExtensionSubtrees() throws Exception {
+    var book=home+"selectors/";
+    createBook(book);
+    for (String target:List.of(book,home,"/principals/")) {
+      String selection="<propfind xmlns='DAV:'><allprop/><x:hint xmlns:x='urn:test'><propname/></x:hint>"
+          +"<include><owner/></include></propfind>";
+      assertThat(sendAs("PROPFIND",target,selection,aliceAuth,"Depth","0").statusCode()).isEqualTo(207);
+      var reversed="<propfind xmlns='DAV:'><include><owner/></include><allprop/></propfind>";
+      assertThat(sendAs("PROPFIND",target,reversed,aliceAuth,"Depth","0").statusCode()).isEqualTo(207);
+      for (String broken:List.of("<allprop/><propname/>","<include/>","<prop/><allprop/>",
+          "<prop><owner>data</owner></prop>","<include/>unexpected<allprop/>"))
+        assertThat(sendAs("PROPFIND",target,"<propfind xmlns='DAV:'>"+broken+"</propfind>",aliceAuth,
+            "Depth","0").statusCode()).as(target+" "+broken).isEqualTo(400);
+    }
+    String ns=" xmlns='"+Contact.NS+"' xmlns:D='DAV:'>";
+    for (String broken:List.of("<addressbook-query"+ns+"<filter/><D:prop/><D:propname/></addressbook-query>",
+        "<addressbook-query"+ns+"<limit><nresults>5</nresults></limit><filter/>text</addressbook-query>",
+        "<addressbook-multiget"+ns+"<D:href>/bad</D:href><D:include/></addressbook-multiget>"))
+      assertThat(sendAs("REPORT",book,broken,aliceAuth,"Depth","0").statusCode()).isEqualTo(400);
+    String reordered="<addressbook-query"+ns+"<filter><prop-filter name='TEL'><param-filter name='TYPE'/>"
+        +"<text-match>hello</text-match></prop-filter></filter><D:propname/></addressbook-query>";
+    assertThat(sendAs("REPORT",book,reordered,aliceAuth,"Depth","1").statusCode()).isEqualTo(207);
   }
 
   @Test

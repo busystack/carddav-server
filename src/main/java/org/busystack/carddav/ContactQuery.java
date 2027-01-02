@@ -104,11 +104,31 @@ final class ContactQuery {
         .filter(e -> NS.equals(e.getNamespaceURI()) && COMMANDS.contains(e.getLocalName())).toList();
   }
 
+  // RFC 6352 §§2, 10.3, 10.7. Selector cardinality matters, ordering does not.
+  static void validateReport(Element root) {
+    var selectors=children(root,DAV,"prop","allprop","propname","include");
+    if (selectors.size()>1 || !scalarText(root).isBlank()) throw new DavException(400,null);
+    for (var selector:selectors)
+      if (is(selector,DAV,"include") || !scalarText(selector).isBlank()) throw new DavException(400,null);
+    var selected=child(root,DAV,"prop");
+    var data=selected==null?null:child(selected,NS,"address-data");
+    if (data!=null) version(data);
+    if (is(root,NS,"addressbook-query")) {
+      if (!children(root,DAV,"href").isEmpty()) throw new DavException(400,null);
+      var limit=child(root,NS,"limit");
+      if (limit!=null && (!scalarText(limit).isBlank() || commands(limit).size()!=1))
+        throw new DavException(400,null);
+      if (commands(root).size()!=(limit==null?1:2)) throw new DavException(400,null);
+    } else if (!commands(root).isEmpty()) throw new DavException(400,null);
+  }
+
   // Validate even filters that happen to have no candidate fields in this collection.
   static void validate(Element filter){
+    if (!scalarText(filter).isBlank()) throw invalid();
     combine(filter,List.of());
     for(var prop:commands(filter)){
       if(!is(prop,NS,"prop-filter")||prop.getAttribute("name").isBlank())throw invalid();
+      if (!scalarText(prop).isBlank()) throw invalid();
       combine(prop,List.of());
       for(var item:commands(prop)){
         if(is(item,NS,"text-match"))textMatch(item,List.of(""));
@@ -145,7 +165,7 @@ final class ContactQuery {
       else if(is(part,NS,"param-filter")){
         String name=part.getAttribute("name");
         if(name.isBlank())throw invalid();
-        var parameters=VCardRules.parameters(field.raw()).getOrDefault(name.toUpperCase(Locale.ROOT),List.of());
+        var parameters=VCardRules.parameters(field.raw(),v4).getOrDefault(name.toUpperCase(Locale.ROOT),List.of());
         var match=child(part,NS,"text-match");
         if(child(part,NS,"is-not-defined")!=null)values.add(parameters.isEmpty());
         else values.add(match==null?!parameters.isEmpty():!parameters.isEmpty() && textMatch(match,parameters));
