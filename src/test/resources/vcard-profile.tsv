@@ -1,0 +1,87 @@
+version	property	source	cardinality	grammar	parameters	wire	converted
+3	NAME	RFC2426 §2.1.2	*	text	-	NAME:Directory	415
+3	PROFILE	RFC2426 §2.1.3	*	VCARD	-	PROFILE:VCARD	415
+3	SOURCE	RFC2426 §2.1.4 E869	*	uri	VALUE CONTEXT	SOURCE:https://example.test/one	=
+3	FN	RFC2426 §3.1.1	1+	text	VALUE LANGUAGE	FN:Éva	=
+3	N	RFC2426 §3.1.2	1+	text 1–5 components	VALUE LANGUAGE	N:Example;Éva	N:Example;Éva;;;
+3	NICKNAME	RFC2426 §3.1.3	*	text list	VALUE LANGUAGE	NICKNAME:One,Two	=
+3	PHOTO	RFC2426 §3.1.4 E1548	*	binary or uri	VALUE ENCODING TYPE	PHOTO;VALUE=uri:https://example.test/img	PHOTO:https://example.test/img
+3	BDAY	RFC2426 §3.1.5	*	date or date-time	VALUE	BDAY:2000-02-29	BDAY:20000229
+3	ADR	RFC2426 §3.2.1 E871	*	text 1–7 components	VALUE LANGUAGE TYPE	ADR:;;Street;City	ADR:;;Street;City;;;
+3	LABEL	RFC2426 §3.2.2	*	text	VALUE LANGUAGE TYPE	LABEL:Example\nStreet	415
+3	TEL	RFC2426 §3.3.1	*	phone-number	TYPE	TEL;TYPE=voice,PREF:+12025550123	TEL;PREF=1;TYPE=voice:+12025550123
+3	EMAIL	RFC2426 §3.3.2 E1551	*	text	TYPE	EMAIL;TYPE=internet,PREF:a@example.test	EMAIL;PREF=1;TYPE=internet:a@example.test
+3	MAILER	RFC2426 §3.3.3	*	text	VALUE LANGUAGE	MAILER:Client	415
+3	TZ	RFC2426 §3.4.1	*	utc-offset or text	VALUE	TZ:-05:30	TZ;VALUE=utc-offset:-0530
+3	GEO	RFC2426 §3.4.2	*	latitude;longitude	-	GEO:52.1;-4.4	GEO:geo:52.1\,-4.4
+3	TITLE	RFC2426 §3.5.1	*	text	VALUE LANGUAGE	TITLE:Engineer	=
+3	ROLE	RFC2426 §3.5.2	*	text	VALUE LANGUAGE	ROLE:Tester	=
+3	LOGO	RFC2426 §3.5.3 E1548	*	binary or uri	VALUE ENCODING TYPE	LOGO;VALUE=uri:https://example.test/img	LOGO:https://example.test/img
+3	AGENT	RFC2426 §3.5.4 E868	*	vcard or uri or text	VALUE	AGENT;VALUE=uri:mailto:a@example.org	415
+3	ORG	RFC2426 §3.5.5	*	structured text	VALUE LANGUAGE	ORG:Unit;Department	=
+3	CATEGORIES	RFC2426 §3.6.1	*	text list	VALUE LANGUAGE	CATEGORIES:One\, two,Three	=
+3	NOTE	RFC2426 §3.6.2	*	text	VALUE LANGUAGE	NOTE;LANGUAGE=fr:Crème\; glace	=
+3	PRODID	RFC2426 §3.6.3	*	text	-	PRODID:-//QA//EN	=
+3	REV	RFC2426 §3.6.4	*	date-time or date	VALUE	REV:2024-03-01T10:15:00Z	REV:20240301T101500Z
+3	SORT-STRING	RFC2426 §3.6.5	*	text	VALUE LANGUAGE	SORT-STRING:Test	415
+3	SOUND	RFC2426 §3.6.6 E1546 E1550	*	binary or uri	VALUE ENCODING TYPE	SOUND;VALUE=uri:https://example.test/loop	SOUND:https://example.test/loop
+3	UID	RFC2426 §3.6.7 E870	1	text	TYPE	UID:urn:uuid:example	UID;VALUE=text:urn:uuid:example
+3	URL	RFC2426 §3.6.8	*	uri	-	URL:https://example.test/path?q=1,2	URL:https://example.test/path?q=1\,2
+3	VERSION	RFC2426 §3.6.9	1	3.0	-	VERSION:3.0	VERSION:4.0
+3	CLASS	RFC2426 §3.7.1	*	token	-	CLASS:PRIVATE	415
+3	KEY	RFC2426 §3.7.2 E1549	*	binary or text	VALUE TYPE ENCODING	KEY;VALUE=text:kept	=
+3	IMPP	RFC4770 §2	*	uri	TYPE	IMPP:xmpp:a@example.test	=
+3	FBURL	RFC2739 §2.3.1	*	uri	-	FBURL:https://example.test/busy	=
+3	CALADRURI	RFC2739 §2.3.2	*	uri	-	CALADRURI:mailto:a@example.test	=
+3	CAPURI	RFC2739 §2.3.3	*	uri	-	CAPURI:https://example.test/cap	415
+3	CALURI	RFC2739 §2.3.4	*	uri	-	CALURI:https://example.test/cal	=
+4	SOURCE	rfc6350#6.1.3	*	uri	PID PREF ALTID MEDIATYPE	SOURCE:https://example.test/one	=
+4	KIND	rfc6350#6.1.4	0–1	token	-	KIND:individual	415
+4	XML	rfc6350#6.1.5	*	text XML element	ALTID	XML:<extra xmlns="urn:extra"/>	415
+4	FN	rfc6350#6.2.1	1+	text	TYPE LANGUAGE ALTID PID PREF	FN:Éva	=
+4	N	rfc6350#6.2.2 rfc9554#2.2	0–1	text 5 or 7 components	SORT-AS LANGUAGE ALTID PHONETIC JSCOMPS	N:Example;Éva;;;	=
+4	NICKNAME	rfc6350#6.2.3	*	text list	TYPE LANGUAGE ALTID PID PREF	NICKNAME:One,Two	=
+4	PHOTO	rfc6350#6.2.4	*	uri	ALTID TYPE MEDIATYPE PREF PID	PHOTO:https://example.test/img	PHOTO;VALUE=uri:https://example.test/img
+4	BDAY	rfc6350#6.2.5	0–1	date-and-or-time or text	LANGUAGE ALTID CALSCALE	BDAY:20000229	=
+4	ANNIVERSARY	rfc6350#6.2.6	0–1	date-and-or-time or text	LANGUAGE ALTID CALSCALE	ANNIVERSARY:---16	415
+4	GENDER	rfc6350#6.2.7	0–1	sex token and text	-	GENDER:F	415
+4	ADR	rfc6350#6.3.1 rfc9554#2.1	*	text 7 or 18 components	LABEL LANGUAGE GEO TZ ALTID PID PREF TYPE CC PHONETIC JSCOMPS	ADR:;;Road;City;;;SE	=
+4	TEL	rfc6350#6.4.1	*	text or uri	TYPE PID PREF ALTID MEDIATYPE	TEL;VALUE=uri:tel:+12025550123	TEL:+12025550123
+4	EMAIL	rfc6350#6.4.2	*	text	PID PREF TYPE ALTID	EMAIL;PREF=1:a@example.test	EMAIL;TYPE=internet,PREF:a@example.test
+4	IMPP	rfc6350#6.4.3	*	uri	PID PREF TYPE MEDIATYPE ALTID SERVICE-TYPE USERNAME	IMPP:xmpp:a@example.test	=
+4	LANG	rfc6350#6.4.4	*	language-tag	PID PREF ALTID TYPE	LANG:en-CA	415
+4	TZ	rfc6350#6.5.1	*	text or uri or utc-offset	ALTID PID PREF TYPE MEDIATYPE	TZ:Europe/Berlin	TZ;VALUE=text:Europe/Berlin
+4	GEO	rfc6350#6.5.2	*	uri	PID PREF TYPE MEDIATYPE ALTID	GEO:geo:52.1\,-4.4	GEO:52.1;-4.4
+4	TITLE	rfc6350#6.6.1	*	text	LANGUAGE PID PREF ALTID TYPE	TITLE:Engineer	=
+4	ROLE	rfc6350#6.6.2	*	text	LANGUAGE PID PREF TYPE ALTID	ROLE:Tester	=
+4	LOGO	rfc6350#6.6.3	*	uri	LANGUAGE PID PREF TYPE MEDIATYPE ALTID	LOGO:https://example.test/img	LOGO;VALUE=uri:https://example.test/img
+4	ORG	rfc6350#6.6.4	*	structured text	SORT-AS LANGUAGE PID PREF ALTID TYPE	ORG:Unit;Department	=
+4	MEMBER	rfc6350#6.6.5	*	uri requires KIND group	PID PREF ALTID MEDIATYPE	MEMBER:mailto:a@example.test	415
+4	RELATED	rfc6350#6.6.6	*	uri or text	PID PREF ALTID TYPE MEDIATYPE LANGUAGE	RELATED;TYPE=friend:urn:uuid:123	415
+4	CATEGORIES	rfc6350#6.7.1	*	text list	PID PREF TYPE ALTID	CATEGORIES:One\, two,Three	=
+4	NOTE	rfc6350#6.7.2	*	text	LANGUAGE PID PREF TYPE ALTID	NOTE:Crème; glace	NOTE:Crème\; glace
+4	PRODID	rfc6350#6.7.3	0–1	text	-	PRODID:-//QA//EN	=
+4	REV	rfc6350#6.7.4	0–1	timestamp	-	REV:20240301T101500Z	=
+4	SOUND	rfc6350#6.7.5	*	uri	LANGUAGE PID PREF TYPE MEDIATYPE ALTID	SOUND:https://example.test/loop	SOUND;VALUE=uri:https://example.test/loop
+4	UID	rfc6350#6.7.6	1	uri or text	-	UID:urn:uuid:example	=
+4	CLIENTPIDMAP	rfc6350#6.7.7	*	positive source;uri	-	CLIENTPIDMAP:2;urn:uuid:source	415
+4	URL	rfc6350#6.7.8	*	uri	PID PREF TYPE MEDIATYPE ALTID	URL:https://example.test/path?q=1\,2	URL:https://example.test/path?q=1,2
+4	VERSION	rfc6350#6.7.9	1	4.0	-	VERSION:4.0	VERSION:3.0
+4	KEY	rfc6350#6.8.1	*	uri or text	ALTID PID PREF TYPE MEDIATYPE	KEY;VALUE=text:kept	=
+4	FBURL	rfc6350#6.9.1	*	uri	PID PREF TYPE MEDIATYPE ALTID	FBURL:https://example.test/busy	=
+4	CALADRURI	rfc6350#6.9.2	*	uri	PID PREF TYPE MEDIATYPE ALTID	CALADRURI:mailto:a@example.test	=
+4	CALURI	rfc6350#6.9.3	*	uri	PID PREF TYPE MEDIATYPE ALTID	CALURI:https://example.test/cal	=
+4	BIRTHPLACE	rfc6474#2.1	0–1	text or uri	ALTID LANGUAGE	BIRTHPLACE:Town	415
+4	DEATHPLACE	rfc6474#2.2	0–1	text or uri	ALTID LANGUAGE	DEATHPLACE:City	415
+4	DEATHDATE	rfc6474#2.3	0–1	date-and-or-time or text	ALTID LANGUAGE CALSCALE	DEATHDATE:20040101	415
+4	EXPERTISE	rfc6715#2.1	*	text	LEVEL INDEX LANGUAGE PREF ALTID TYPE	EXPERTISE;LEVEL=expert:Cooking	415
+4	HOBBY	rfc6715#2.2	*	text	LEVEL INDEX LANGUAGE PREF ALTID TYPE	HOBBY;INDEX=1:Drawing	415
+4	INTEREST	rfc6715#2.3	*	text	LEVEL INDEX LANGUAGE PREF ALTID TYPE	INTEREST;LEVEL=high:Hiking	415
+4	ORG-DIRECTORY	rfc6715#2.4 E3341	*	uri	PREF INDEX LANGUAGE PID ALTID TYPE	ORG-DIRECTORY:https://example.test/dir	415
+4	CONTACT-URI	rfc8605#2.1	*	uri	PREF	CONTACT-URI:mailto:a@example.test	415
+4	CREATED	rfc9554#3.1	0–1	timestamp	-	CREATED:20260301T121212Z	415
+4	GRAMGENDER	rfc9554#3.2	*	token	LANGUAGE	GRAMGENDER;LANGUAGE=de:feminine	415
+4	LANGUAGE	rfc9554#3.3	0–1	language-tag	-	LANGUAGE:en	415
+4	PRONOUNS	rfc9554#3.4	*	text	LANGUAGE PREF TYPE ALTID	PRONOUNS:they/them	415
+4	SOCIALPROFILE	rfc9554#3.5	*	uri or text	SERVICE-TYPE USERNAME	SOCIALPROFILE;SERVICE-TYPE=Mastodon:https://example.test/u	415
+4	JSPROP	rfc9555#3.2.1	*	compact JSON in text	JSPTR	JSPROP;JSPTR="org.test:extra":"present"	415

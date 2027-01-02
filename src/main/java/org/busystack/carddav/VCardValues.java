@@ -23,7 +23,8 @@ final class VCardValues {
 
   // RFC 6350 §§5.6, 6.4.1 and 6.6.6. Other specifications may add typed properties.
   private static final Set<String> NO_TYPE = Set.of("BEGIN","END","SOURCE","KIND","XML","N",
-      "BDAY","ANNIVERSARY","GENDER","MEMBER","PRODID","REV","UID","CLIENTPIDMAP","VERSION");
+      "BDAY","ANNIVERSARY","GENDER","MEMBER","PRODID","REV","UID","CLIENTPIDMAP","VERSION",
+      "BIRTHPLACE","DEATHPLACE","DEATHDATE","CONTACT-URI","CREATED","GRAMGENDER","LANGUAGE","SOCIALPROFILE");
   private static final Set<String> TEL_TYPES = Set.of("text","voice","fax","cell","video","pager","textphone");
   private static final Set<String> RELATED_TYPES = Set.of("contact","acquaintance","friend","met",
       "co-worker","colleague","co-resident","neighbor","child","parent","sibling","spouse","kin",
@@ -33,7 +34,7 @@ final class VCardValues {
   // unless the sender identifies the value type.
   private static List<String> types(String name, boolean v4) {
     if (TEXT.contains(name) || (v4 ? TEXT4 : TEXT3).contains(name)) return List.of("text");
-    if (URI.contains(name) || v4 && URI4.contains(name)) return List.of("uri");
+    if (URI.contains(name) || !v4 && name.equals("CAPURI") || v4 && URI4.contains(name)) return List.of("uri");
     if (v4) return switch (name) {
       case "BDAY","ANNIVERSARY","DEATHDATE" -> List.of("date-and-or-time","text");
       case "REV","CREATED" -> List.of("timestamp");
@@ -59,23 +60,22 @@ final class VCardValues {
   static void validate(Contact.Field field, Map<String,List<String>> params, boolean v4) {
     var name = field.name();
     String raw = field.value();
-    for (var key : List.of("VALUE","PREF","ALTID","LANGUAGE","CALSCALE","ENCODING","CHARSET",
-        "MEDIATYPE","GEO","TZ","LABEL","INDEX","PROP-ID"))
-      if (params.containsKey(key) && params.get(key).size()!=1) throw invalid();
     var allowed = types(name,v4);
     var kind = valueType(params,allowed);
     if (!v4 && !params.containsKey("VALUE") && (name.equals("REV") || name.equals("BDAY")))
       kind = raw.contains("T") ? "date-time" : "date";
+    if (!v4 && kind.equals("ptext") && allowed.contains("text")) kind="text";
+    VCardParameters.validate(name,kind,params,v4,!allowed.isEmpty() || name.equals("CLIENTPIDMAP") || name.equals("GEO"));
     if (!allowed.isEmpty() && !allowed.contains(kind)) throw invalid();
     if (params.containsKey("VALUE") && !kind.matches("[a-zA-Z0-9-]+")) throw invalid();
     // RFC 2426 §§2.4.1, 3.7.2, 5. Charset belongs on the MIME envelope.
     // An explicit value type must agree with the inline binary encoding.
+    if (name.equals("GEO") && !v4 && params.containsKey("VALUE")) throw invalid();
     if (params.containsKey("CHARSET")) throw invalid();
     if (params.containsKey("ENCODING") && (v4 || !kind.equals("binary")
         || !"b".equalsIgnoreCase(params.get("ENCODING").getFirst()))) throw invalid();
     if (params.containsKey("CALSCALE") && (!kind.equals("date-and-or-time") || raw.startsWith("T")))
       throw invalid();
-    if (params.containsKey("SORT-AS") && !Set.of("N","ADR","ORG").contains(name)) throw invalid();
     if (params.containsKey("LANGUAGE")) {
       if (kind.equals("date-and-or-time")) throw invalid();
       language(params.get("LANGUAGE").getFirst());
@@ -102,17 +102,35 @@ final class VCardValues {
       if (name.equals("PROFILE") && !raw.equalsIgnoreCase("VCARD")) throw invalid();
       if (name.equals("CLASS") && !raw.matches("[A-Za-z0-9-]+")) throw invalid();
     } else {
-      if (name.equals("KIND") && !raw.matches("[A-Za-z0-9-]+")) throw invalid();
+      if ((name.equals("KIND")||name.equals("GRAMGENDER")) && !raw.matches("[A-Za-z0-9-]+")) throw invalid();
       if (name.equals("GENDER") && (!raw.split(";",2)[0].matches("(?i)[MFONU]?")
           || VCardRules.components(raw)>2)) throw invalid();
     }
 
+    if (allowed.isEmpty() && Set.of("date","time","date-time","date-and-or-time","integer","float").contains(kind)
+        && raw.indexOf(',')>=0 && v4) {
+      for (String item:raw.split(",",-1))
+        validate(new Contact.Field(name,field.raw(),item),params,true);
+      return;
+    }
+
     switch (kind) {
       case "uri" -> {
-        try {
-          // RFC 6350 errata 3845 and 3846 address commas in data and geo URIs.
-          if (!java.net.URI.create(v4 ? raw.replace("\\,",",") : raw).isAbsolute() || !raw.chars().allMatch(c -> c<128)) throw invalid();
-        } catch (IllegalArgumentException bad) { throw invalid(); }
+        if (!absoluteUri(raw,v4)) throw invalid();
+      }
+      case "time" -> {
+        if (!(v4?TIME:OLD_TIME).matcher(raw).matches()) throw invalid();
+      }
+      case "boolean" -> {
+        if (!raw.equalsIgnoreCase("true") && !raw.equalsIgnoreCase("false")) throw invalid();
+      }
+      case "integer" -> {
+        if (!raw.matches("[+-]?[0-9]+")) throw invalid();
+        try { Long.parseLong(raw); }
+        catch (NumberFormatException outOfRange) { throw invalid(); }
+      }
+      case "float" -> {
+        if (!raw.matches("[+-]?[0-9]+(?:\\.[0-9]+)?")) throw invalid();
       }
       case "language-tag" -> language(raw);
       case "timestamp","date-and-or-time","date","date-time" -> date(raw,kind,v4);
@@ -121,14 +139,30 @@ final class VCardValues {
       }
       case "binary" -> {
         if (!params.containsKey("ENCODING")) throw invalid();
+        if (raw.length()%4!=0) throw invalid();
         try { Base64.getDecoder().decode(raw); }
         catch (IllegalArgumentException malformed) { throw invalid(); }
       }
       case "text" -> {
         if (params.containsKey("ENCODING")) throw invalid();
-        decoded(field,true,v4);
+        var text=decoded(field,true,v4);
+        if (v4 && name.equals("XML")) {
+          try {
+            var element=org.busystack.dav.protocol.DavXml.parse(text.getFirst().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            if (element.getNamespaceURI()==null || element.getNamespaceURI().equals("urn:ietf:params:xml:ns:vcard-4.0"))
+              throw invalid();
+          } catch (org.busystack.dav.protocol.DavException malformed) { throw invalid(); }
+        }
       }
     }
+  }
+
+  static boolean absoluteUri(String value,boolean v4) {
+    try {
+      // RFC 6350 errata 3845 and 3846. Unescape URI commas, never split them.
+      return value.chars().allMatch(c -> c<128) &&
+          java.net.URI.create(v4 ? value.replace("\\,",",") : value).isAbsolute();
+    } catch (IllegalArgumentException malformed) { return false; }
   }
 
   private static void language(String value) {
@@ -148,6 +182,8 @@ final class VCardValues {
     var kind = valueType(VCardRules.parameters(field.raw(),v4),types(field.name(),v4));
     return switch (kind) {
       case "text","phone-number","" -> decoded(field,false,v4);
+      case "date","time","date-time","date-and-or-time","integer","float" ->
+          v4 ? List.of(field.value().split(",",-1)) : List.of(field.value());
       case "uri" -> List.of(v4 ? field.value().replace("\\,",",") : field.value());
       default -> List.of(field.value());
     };
@@ -199,13 +235,13 @@ final class VCardValues {
   private static final Pattern OLD_TIME = Pattern.compile(HOUR+":?"+MIN+":?"+SEC+
       "(?:,[0-9]+)?(?:Z|[+-]"+HOUR+":?"+MIN+")?");
 
-  private static void date(String raw, String kind, boolean v4) {
+  static void date(String raw, String kind, boolean v4) {
     int split = raw.indexOf('T');
     String date = split<0 ? raw : raw.substring(0,split);
     String time = split<0 ? "" : raw.substring(split+1);
     boolean stamp = kind.equals("timestamp");
     if (!v4) {
-      if (!date.matches("[0-9]{4}-?[0-9]{2}-?[0-9]{2}")) throw invalid();
+      if (!date.matches("[0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2}")) throw invalid();
       date = date.replace("-","");
       if (kind.equals("date-time") ? !OLD_TIME.matcher(time).matches() : split>=0) throw invalid();
     } else if (stamp) {

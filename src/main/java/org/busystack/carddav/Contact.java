@@ -30,6 +30,11 @@ record Contact(String uid, String version, List<Field> fields) {
   static DavException invalid() { return new DavException(403, card("valid-address-data")); }
 
   static Contact parse(byte[] content) {
+    return parse(content,false);
+  }
+
+  // An inline v3 AGENT is not itself an address object resource. Its UID is optional.
+  static Contact parse(byte[] content,boolean embedded) {
     if (content.length > 1048576) throw new DavException(403, card("max-resource-size"));
     try {
       var text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(content)).toString();
@@ -53,18 +58,25 @@ record Contact(String uid, String version, List<Field> fields) {
         if (fields.size()>4096) throw new DavException(403, card("max-resource-size"));
       }
       var versions = fields.stream().filter(f -> f.name().equals("VERSION")).toList();
-      if (versions.size()!=1 || fields.stream().filter(f -> f.name().equals("UID")).count()!=1)
-        throw invalid();
+      long identifiers=fields.stream().filter(f -> f.name().equals("UID")).count();
+      if (versions.size()!=1 || identifiers>1 || !embedded && identifiers==0) throw invalid();
       String version = versions.getFirst().value();
       if (!List.of("3.0","4.0").contains(version))
         throw new DavException(403, card("supported-address-data"));
       if (version.equals("4.0") && !fields.getFirst().name().equals("VERSION")) throw invalid();
-      var parsed = Ezvcard.parse(text).all();
+      // Use the library only for the mandatory model. Inline XML and AGENT
+      // must go through our bounded parsers before any content-specific decoding.
+      var core=new StringBuilder("BEGIN:VCARD\r\nVERSION:").append(version).append("\r\n");
+      for (var field:fields)
+        if (field.name().equals("UID") || field.name().equals("FN") || field.name().equals("N"))
+          core.append(field.raw()).append(':').append(field.value()).append("\r\n");
+      var parsed = Ezvcard.parse(core.append("END:VCARD\r\n").toString()).all();
       if (parsed.size()!=1) throw invalid();
       var model = parsed.getFirst();
       if (model.getVersion() != (version.equals("4.0") ? VCardVersion.V4_0 : VCardVersion.V3_0)
-          || model.getFormattedName()==null || model.getUid()==null
+          || model.getFormattedName()==null || identifiers!=0 && model.getUid()==null
           || version.equals("3.0") && model.getStructuredName()==null) throw invalid();
+      if (identifiers==0) return new Contact(null,version,List.copyOf(fields));
       var uid=model.getUid().getValue();
       if (uid==null || uid.isBlank() || uid.getBytes(StandardCharsets.UTF_8).length>1024) throw invalid();
       return new Contact(uid,version,List.copyOf(fields));

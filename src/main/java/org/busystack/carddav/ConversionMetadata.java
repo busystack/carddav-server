@@ -67,7 +67,7 @@ final class ConversionMetadata {
     }
   }
 
-  private static List<String> split(String text, char delimiter) {
+  static List<String> split(String text, char delimiter) {
     var parts = new ArrayList<String>();
     int start = 0;
     for (int i = 0; i < text.length(); ++i) {

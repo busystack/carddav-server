@@ -12,11 +12,13 @@ import org.w3c.dom.Element;
 final class ContactQuery {
   private ContactQuery() {}
   static int limit(Element input) {
-    try {
-      int n=Integer.parseInt(scalarText(input));
-      if(n<1)throw new NumberFormatException();
-      return Math.min(n,1000);
-    } catch(NumberFormatException ex){throw new DavException(400,null);}
+    String digits=scalarText(input);
+    if (!digits.matches("[0-9]+") || !commands(input).isEmpty()) throw new DavException(400,null);
+    // RFC 6352 §10.6.1 is unsigned, with no 32-bit bound. Respect zero
+    // and saturate at the server limit before an integer can overflow.
+    int n=0;
+    for (int i=0;i<digits.length() && n<1000;i++) n=n*10+digits.charAt(i)-'0';
+    return Math.min(n,1000);
   }
 
   static String version(Element selection) {
@@ -24,9 +26,10 @@ final class ContactQuery {
     if (!List.of("3.0","4.0").contains(version)
         || selection.hasAttribute("content-type")&&!"text/vcard".equalsIgnoreCase(selection.getAttribute("content-type")))
       throw new DavException(403,card("supported-address-data"));
+    if (!scalarText(selection).isBlank()) throw new DavException(400,null);
     var selectors = commands(selection);
     for (var item : selectors) {
-      if (!commands(item).isEmpty()) throw new DavException(400, null);
+      if (!commands(item).isEmpty() || !scalarText(item).isBlank()) throw new DavException(400, null);
       if (is(item, NS, "allprop") && selectors.size() == 1) continue;
       if (!is(item, NS, "prop") || item.getAttribute("name").isBlank()
           || item.hasAttribute("novalue") && !Set.of("yes", "no").contains(item.getAttribute("novalue")))
@@ -46,6 +49,10 @@ final class ContactQuery {
         double quality=0;
         for(var range:ranges){
           if(!range.includes(new org.springframework.http.MediaType("text","vcard")))continue;
+          if (range.getParameters().keySet().stream().anyMatch(k ->
+              !Set.of("version","charset","q").contains(k.toLowerCase(Locale.ROOT)))) continue;
+          if (range.getParameter("q")!=null && !range.getParameter("q").matches("0(?:\\.[0-9]{0,3})?|1(?:\\.0{0,3})?"))
+            throw new DavException(400,null);
           String requested=range.getParameter("version");
           if(requested!=null&&!version.equals(requested.replace("\"","")))continue;
           var charset=range.getCharset();
@@ -80,18 +87,20 @@ final class ContactQuery {
     if(!requested.equals(version))original=new String(convert(content,requested),StandardCharsets.UTF_8);
     var wanted=children(selection,NS,"prop");
     if(wanted.isEmpty())return original;
-    var result=new StringBuilder("BEGIN:VCARD\r\n");
+    var result=new ArrayList<String>();
+    result.add("BEGIN:VCARD");
     for(String line:original.replaceAll("\\r?\\n[ \\t]","").split("\\r?\\n")){
       int delimiter=Contact.delimiter(line,':');
       if(delimiter<1)continue;
       var key=line.substring(0,delimiter).split(";",2)[0];
       if (key.equalsIgnoreCase("BEGIN") || key.equalsIgnoreCase("END")) continue;
       for(var property:wanted)if(Contact.matchesName(property.getAttribute("name"),key)){
-        result.append("yes".equals(property.getAttribute("novalue"))?line.substring(0,delimiter+1):line).append("\r\n");
+        result.add("yes".equals(property.getAttribute("novalue"))?line.substring(0,delimiter+1):line);
         break;
       }
     }
-    return result.append("END:VCARD\r\n").toString();
+    result.add("END:VCARD");
+    return new String(VCardConversion.fold(result),StandardCharsets.UTF_8);
   }
 
   // RFC 4918 §17. Foreign extension subtrees do not participate in grammar or matching.
@@ -113,6 +122,8 @@ final class ContactQuery {
     var selected=child(root,DAV,"prop");
     var data=selected==null?null:child(selected,NS,"address-data");
     if (data!=null) version(data);
+    if (selected!=null) for (var key:children(selected))
+      if (key!=data && !scalarText(key).isBlank()) throw new DavException(400,null);
     if (is(root,NS,"addressbook-query")) {
       if (!children(root,DAV,"href").isEmpty()) throw new DavException(400,null);
       var limit=child(root,NS,"limit");
@@ -133,12 +144,12 @@ final class ContactQuery {
       for(var item:commands(prop)){
         if(is(item,NS,"text-match"))textMatch(item,List.of(""));
         else if(is(item,NS,"is-not-defined")){
-          if(commands(prop).size()!=1||!commands(item).isEmpty())throw invalid();
+          if(commands(prop).size()!=1||!commands(item).isEmpty()||!scalarText(item).isBlank())throw invalid();
         }else if(is(item,NS,"param-filter")){
-          if(item.getAttribute("name").isBlank()||commands(item).size()>1)throw invalid();
+          if(item.getAttribute("name").isBlank()||commands(item).size()>1||!scalarText(item).isBlank())throw invalid();
           for(var parameter:commands(item)){
             if(is(parameter,NS,"text-match"))textMatch(parameter,List.of(""));
-            else if(!is(parameter,NS,"is-not-defined")||!commands(parameter).isEmpty())throw invalid();
+            else if(!is(parameter,NS,"is-not-defined")||!commands(parameter).isEmpty()||!scalarText(parameter).isBlank())throw invalid();
           }
         }else throw invalid();
       }

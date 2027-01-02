@@ -1,0 +1,176 @@
+package org.busystack.carddav;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.assertj.core.api.Assertions.*;
+import static org.busystack.carddav.VCardTest.*;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.util.*;
+import org.busystack.dav.protocol.DavException;
+import org.busystack.dav.protocol.DavXml;
+import org.junit.jupiter.api.Test;
+
+class VCardProfileTest {
+  private static byte[] document(String version,String key,String wire) {
+    var lines=new ArrayList<String>();
+    lines.add("BEGIN:VCARD");
+    if (!key.equals("VERSION")) lines.add("VERSION:"+version);
+    else lines.add(wire);
+    if (!key.equals("UID")) lines.add("UID:urn:uuid:stable");
+    if (!key.equals("FN")) lines.add("FN:Test");
+    if (!key.equals("N")) lines.add("N:Test;;;;");
+    if (key.equals("MEMBER")) lines.add("KIND:group");
+    if (!key.equals("VERSION")) lines.add(wire);
+    lines.add("END:VCARD");
+    return (String.join("\r\n",lines)+"\r\n").getBytes(UTF_8);
+  }
+
+  @Test void propertyGrammarAndOppositeVersionExpectations() throws Exception {
+    var cases=new HashSet<String>();
+    try (var in=new BufferedReader(new InputStreamReader(
+        Objects.requireNonNull(getClass().getResourceAsStream("/vcard-profile.tsv")),UTF_8))) {
+      in.readLine();
+      for (String line:in.lines().toList()) {
+        var row=line.split("\t",-1);
+        assertThat(row).as(line).hasSize(8);
+        String version=row[0]+".0",key=row[1],wire=row[6],expected=row[7];
+        String target=version.equals("4.0")?"3.0":"4.0";
+        assertThat(cases.add(version+"/"+key)).as(line).isTrue();
+        var bytes=document(version,key,wire);
+        var contact=Contact.parse(bytes);
+        VCardRules.admit(contact,"text/vcard;version="+version);
+        assertThat(ContactQuery.convert(bytes,version)).as(line).isEqualTo(bytes);
+        if ("415".equals(expected)) {
+          assertThatThrownBy(()->ContactQuery.convert(bytes,target)).as(line)
+              .isInstanceOfSatisfying(DavException.class,e->{
+                assertThat(e.status()).isEqualTo(415);
+                assertThat(e.condition()).isEqualTo(Contact.card("supported-address-data-conversion"));
+              });
+        } else {
+          String converted=new String(ContactQuery.convert(bytes,target),UTF_8);
+          assertThat(converted.lines().toList()).as(line)
+              .containsOnlyOnce("=".equals(expected)?wire:expected);
+        }
+        // VALUE cannot conflict with the registered default or the selected explicit type.
+        bad(document(version,key,wire.replaceFirst(key,key+";VALUE=boolean")));
+        if (row[3].equals("0–1") || row[3].equals("1")) bad(document(version,key,wire+"\r\n"+wire));
+        if (row[3].startsWith("1")) bad(new String(bytes,UTF_8).replace(wire+"\r\n","").getBytes(UTF_8));
+      }
+    }
+    assertThat(cases).hasSize(86);
+  }
+
+  private static void bad(byte[] bytes) {
+    assertThatThrownBy(()->VCardRules.admit(Contact.parse(bytes),null)).as(new String(bytes,UTF_8))
+        .isInstanceOfSatisfying(DavException.class,e->assertThat(e.status()).isEqualTo(403));
+  }
+
+  @Test void typedExtensionsAndModernParameterRelationships() {
+    for (String ok:List.of("SOCIALPROFILE;SERVICE-TYPE=Example;VALUE=text:Alice",
+        "IMPP;USERNAME=Alice;SERVICE-TYPE=XMPP:xmpp:a@b","GRAMGENDER;LANGUAGE=en:feminine\r\nGRAMGENDER;LANGUAGE=de:neuter",
+        "PRONOUNS;PREF=2;LANGUAGE=en:they/them","NOTE;AUTHOR=\"mailto:test@example.org\";AUTHOR-NAME=Test:Hi",
+        "NOTE;CREATED=20240229T100000Z;DERIVED=TRUE:hello","HOBBY;LEVEL=low;INDEX=1:Playing",
+        "NOTE;PROP-ID="+"A".repeat(255)+":Hello","ADR;CC=US;LABEL=Store;GEO=\"geo:37.8,-122.2\";TZ=Pacific:;;Street;City;;;USA",
+        "PHOTO;MEDIATYPE=image/png:https://example.org/png","X-TEST;VALUE=integer:-123456",
+        "X-TEST;VALUE=float:9.25","X-TEST;VALUE=time:0830","X-TEST;VALUE=boolean:FALSE",
+        "ADR;ALTID=a:;;Street;City;;;US\r\nADR;ALTID=a;PHONETIC=script;SCRIPT=Latn:;;Road;;;;"))
+      valid("4.0",ok);
+    for (String nope:List.of("SOCIALPROFILE;VALUE=text:user","SOCIALPROFILE;SERVICE-TYPE=X;USERNAME=u;VALUE=text:u",
+        "SOCIALPROFILE;SERVICE-TYPE=A;SERVICE-TYPE=B:https://example.org/","URL;USERNAME=a:https://test.example/a",
+        "LANGUAGE;LANGUAGE=en:en","GRAMGENDER:two words","GRAMGENDER;LANGUAGE=en:neuter\r\nGRAMGENDER;LANGUAGE=EN:common",
+        "NOTE;GROUP=item1:hi","NOTE;AUTHOR=not-uri:x","NOTE;AUTHOR-NAME=\"\":x","NOTE;DERIVED=yes:a",
+        "NOTE;CREATED=20230229T090000:a","NOTE;PROP-ID=:x","NOTE;PROP-ID="+"A".repeat(256)+":x",
+        "NOTE;PROP-ID=1:x\r\nNOTE;PROP-ID=1:y","NOTE;PROP-ID=x.y:x","NOTE;CC=US:a",
+        "NOTE;PHONETIC=ipa:hi","NOTE;MEDIATYPE=image/png:a","ADR;CC=USA:;;Street;City;;;US",
+        "ADR;GEO=\"relative\":;;Street;City;;;US","ADR;PHONETIC=ipa;ALTID=1:;;Street;City;;;US",
+        "ADR;ALTID=a:;;Street;City;;;US\r\nADR;ALTID=a;PHONETIC=script:;;Road;;;;",
+        "ADR;ALTID=a:;;Street;City;;;US\r\nADR;ALTID=a;PHONETIC=ipa:Postbox;;;;;;",
+        "ADR:;;Street;City;;;US;extra","HOBBY;INDEX=0:Cooking","HOBBY;LEVEL=expert:Cooking",
+        "EXPERTISE;LEVEL=high:Cooking","NOTE;LEVEL=expert:Hi","PHOTO;MEDIATYPE=text:https://example.org/a",
+        "X-TEST;VALUE=boolean:yes","X-TEST;VALUE=time:2460","X-TEST;VALUE=float:1e2","X-TEST;VALUE=integer:1.1",
+        "XML:<missing/>","XML:<note xmlns=\"urn:ietf:params:xml:ns:vcard-4.0\"/>","XML:<broken",
+        "BDAY;PREF=1:20240229","REV;ALTID=a:20240229T100000Z","KIND;PID=2:group"))
+      bad(source("4.0",nope));
+    for (String nope:List.of("PHOTO;ENCODING=b:QQ","BDAY:2024-0229","BDAY:202402-29",
+        "GEO;TYPE=home:12;20","NOTE;PREF=1:x","NOTE;TYPE=home:Other","PROFILE;VALUE=text:VCARD"))
+      bad(source("3.0",nope));
+  }
+
+  @Test void inlineAgentBoundariesAndIntegerRanges() {
+    String agent="AGENT:BEGIN\\:VCARD\\nVERSION\\:3.0\\nN\\:Agent\\;Ann\\nFN\\:Ann Agent\\nEND\\:VCARD\\n";
+    valid("3.0",agent);
+    for (var malformed:List.of("AGENT:just text",agent.replace("3.0","4.0"),
+        agent.replace("FN\\:Ann Agent\\n",""),agent.replace("\\;",";"),agent.replace("\\:"," :")))
+      bad(source("3.0",malformed));
+    String values="-9223372036854775808,+9223372036854775807";
+    var numbers=valid("4.0","X-COUNT;VALUE=integer:"+values);
+    assertThat(VCardValues.search(numbers.fields().getLast(),true)).containsExactly("-9223372036854775808","+9223372036854775807");
+    for (String bad:List.of("9223372036854775808","-9223372036854775809","1,","1,2.3"))
+      bad(source("4.0","X-COUNT;VALUE=integer:"+bad));
+  }
+
+  @Test void coordinatesTimeZoneCaretMediaAndMultibyteFolding() {
+    String note="É𐐀雪".repeat(50);
+    String png="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    byte[] legacy=source("3.0","TZ:+01:30\r\nGEO:90.0;-180.0\r\nNOTE;X-TAG=a^nb:"+note
+        +"\r\nPHOTO;TYPE=PNG;ENCODING=b:"+png);
+    String modern=new String(ContactQuery.convert(legacy,"4.0"),UTF_8);
+    for (String line:modern.split("\r\n")) assertThat(line.getBytes(UTF_8).length).isLessThanOrEqualTo(75);
+    assertThat(modern.replace("\r\n ","")).contains("NOTE;X-TAG=a^^nb:"+note,
+        "TZ;VALUE=utc-offset:+0130","GEO:geo:90.0\\,-180.0","PHOTO:data:image/png;base64\\,"+png);
+    var restored=new String(ContactQuery.convert(modern.getBytes(UTF_8),"3.0"),UTF_8).replace("\r\n ","");
+    assertThat(restored).contains("NOTE;X-TAG=a^nb:"+note,"GEO:90.0;-180.0","TZ:+01:30","PHOTO;VALUE=uri:data:image/png;base64,"+png);
+    for (String extra:List.of("GEO:geo:1\\,2\\,3","GEO:geo:1\\,2;u=1","TZ;VALUE=uri:https://example.org/zone",
+        "NOTE;X-PARAM=one^ntwo:Hi","NOTE;X-PARAM=one^'two:Hi"))
+      assertThatThrownBy(()->ContactQuery.convert(source("4.0",extra),"3.0"))
+          .isInstanceOfSatisfying(DavException.class,e->assertThat(e.status()).isEqualTo(415));
+  }
+
+  @Test void collationAndNegationForEveryMatchOperation() {
+    var names=Map.of("equals","åSA, 雪","contains","åSA,","starts-with","åS","ends-with","åSA, 雪");
+    for (String version:List.of("3.0","4.0")) {
+      var card=valid(version,"a.NICKNAME:Åsa\\, 雪,Tim\r\nb.NICKNAME:Other");
+      for (var entry:names.entrySet()) for (boolean negate:List.of(false,true))
+        for (String collation:List.of("default","i;ascii-casemap","i;unicode-casemap")) {
+          String filter="<filter xmlns='"+Contact.NS+"'><prop-filter name='a.NICKNAME'><text-match collation='"
+              +collation+"' match-type='"+entry.getKey()+"' negate-condition='"+(negate?"yes":"no")+"'>"
+              +entry.getValue()+"</text-match></prop-filter></filter>";
+          var xml=DavXml.parse(filter.getBytes(UTF_8));
+          ContactQuery.validate(xml);
+          assertThat(ContactQuery.matches(xml,card)).as(filter).isEqualTo(negate==collation.contains("ascii"));
+        }
+    }
+  }
+
+  @Test void parameterGrammarExamples() {
+    var date=valid("4.0","BDAY;CALSCALE=gregorian:20000229");
+    assertThat(date.version()).isEqualTo("4.0");
+    var extended=valid("4.0","ADR;JSCOMPS=\"s,\\, ;10;s, ;11;3\":;;54321 Oak St;Reston;;;;;;;54321;Oak St;;;;;;\r\n"
+        +"SOCIALPROFILE;SERVICE-TYPE=\"Mastodon\":https://example.com/@foo");
+    assertThat(VCardRules.parameters(extended.fields().getLast().raw(),true).get("SERVICE-TYPE"))
+        .containsExactly("Mastodon");
+    for (var bad:List.of("NOTE;TZ=GMT:one","NOTE;LABEL=hello:one","NOTE;SCRIPT=Lat:one",
+        "BDAY;CALSCALE=gregorian:T235959","BDAY;INDEX=1:20000229","NOTE;GEO=\"geo:1,2\":one",
+        "ADR;ALTID=1:;;Street;;;;\r\nADR;ALTID=1;PHONETIC=ipa;LANGUAGE=fr:;;a;;;;\r\n"
+            +"ADR;ALTID=1;PHONETIC=ipa;LANGUAGE=FR:;;b;;;;"))
+      bad(source("4.0",bad));
+    valid("4.0","ORG;SORT-AS=\"Alpha,Beta\":Alpha;Beta");
+    bad(source("4.0","ORG;SORT-AS=\"Alpha,Beta\":Alpha"));
+    bad(source("4.0","HOBBY;INDEX=9223372036854775808:Cooking"));
+    valid("3.0","SOURCE;CONTEXT=LDAP:ldap://example.com/directory");
+    bad(source("3.0","NOTE;CONTEXT=LDAP:one"));
+    for (String rank:List.of("1","99","100","02")) valid("4.0","EMAIL;PREF="+rank+":a@b");
+    for (String kind:List.of("billing","delivery")) {
+      valid("4.0","ADR;TYPE="+kind+":;;Road;;;;");
+      bad(source("4.0","EMAIL;TYPE="+kind+":a@b"));
+    }
+    for(String mime:List.of("audio/mpeg","image/jpeg")) {
+      String property=mime.startsWith("audio")?"SOUND":"PHOTO";
+      String modern=property+";MEDIATYPE="+mime+":https://example.org/a";
+      var legacy=ContactQuery.convert(source("4.0",modern),"3.0");
+      assertThat(new String(legacy,UTF_8)).contains(property+";TYPE="+mime.split("/")[1]+";VALUE=uri:https://example.org/a");
+      assertThat(new String(ContactQuery.convert(legacy,"4.0"),UTF_8)).contains(modern);
+    }
+  }
+}
