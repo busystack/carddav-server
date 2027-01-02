@@ -892,7 +892,10 @@ class AddressBooks {
       });
       if(count[0]>maximum){
         var truncated=add(root,d("response"));
-        text(truncated,d("href"),base);text(truncated,d("status"),"HTTP/1.1 507 Insufficient Storage");
+        // RFC 6352 §8.6.2 identifies the query target, even when a zero limit
+        // truncates the single result of a report on an address object.
+        text(truncated,d("href"),member==null?base:base+DavUris.encode(member.name()));
+        text(truncated,d("status"),"HTTP/1.1 507 Insufficient Storage");
         add(add(truncated,d("error")),d("number-of-matches-within-limits"));
       }
     } else if(is(request,DAV,"sync-collection") && member==null){

@@ -411,6 +411,17 @@ class AddressBooksIT {
         aliceAuth,"Depth","0");
     assertThat(namesOnly.statusCode()).isEqualTo(207);
     assertThat(namesOnly.body()).contains("supported-collation-set").doesNotContain("address-data");
+    for (String target:List.of(book,member)) {
+      var zero=sendAs("REPORT",target,query.replace(">1<",">0<"),aliceAuth,
+          "Depth",target.equals(book)?"1":"0");
+      assertThat(zero.statusCode()).isEqualTo(207);
+      var multi=org.busystack.dav.protocol.DavXml.parse(zero.body().getBytes(StandardCharsets.UTF_8));
+      var failure=single(multi,"response");
+      assertThat(single(failure,"href").getTextContent()).isEqualTo("https://calendar.example/team/dav"+target);
+      assertThat(single(failure,"status").getTextContent()).isEqualTo("HTTP/1.1 507 Insufficient Storage");
+      single(single(failure,"error"),"number-of-matches-within-limits");
+      assertThat(zero.body()).doesNotContain("getetag");
+    }
     assertThat(sendAs("REPORT",book,query,aliceAuth,"Depth","infinity").body())
         .contains("a.vcf","507 Insufficient Storage","number-of-matches-within-limits").doesNotContain("b.vcf");
     assertThat(sendAs("REPORT",book,query.replace("<D:getetag/>","<C:address-data version='9.0'/>"),
