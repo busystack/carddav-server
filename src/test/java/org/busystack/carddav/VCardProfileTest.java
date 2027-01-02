@@ -26,6 +26,43 @@ class VCardProfileTest {
     return (String.join("\r\n",lines)+"\r\n").getBytes(UTF_8);
   }
 
+  @Test void legacyEnvelopeGroupsAndDelimitersRemainDistinctFromV4() {
+    String body="VERSION:3.0\r\nUID:urn:contact\r\nN:Contact;;;;\r\nFN:Contact\r\n";
+    var select=DavXml.parse(("<address-data xmlns='"+Contact.NS+"'><prop name='FN'/>"
+        +"</address-data>").getBytes(UTF_8));
+    for (var begin:List.of("BEGIN:VCARD","I-1.bEgIn:vCaRd")) {
+      for (var end:List.of("END:VCARD","D2.eNd:VCARD")) {
+        byte[] bytes=(begin+"\r\n\r\n"+body+end+"\r\n\r\n").getBytes(UTF_8);
+        VCardRules.admit(Contact.parse(bytes),null);
+        assertThat(ContactQuery.convert(bytes,"3.0")).isEqualTo(bytes);
+        assertThat(ContactQuery.render(select,bytes,"3.0")).isEqualTo(begin+"\r\nFN:Contact\r\n"+end+"\r\n");
+        if (begin.contains(".")||end.contains(".")) {
+          assertThatThrownBy(()->ContactQuery.convert(bytes,"4.0")).isInstanceOfSatisfying(
+              DavException.class,e->assertThat(e.status()).isEqualTo(415));
+        } else assertThat(new String(ContactQuery.convert(bytes,"4.0"),UTF_8)).contains("VERSION:4.0");
+      }
+    }
+    for (var version:List.of("3.0","4.0")) {
+      String card="BEGIN:VCARD\r\n"+body.replace("3.0",version)+"END:VCARD\r\n";
+      for (var invalid:List.of("a.b."+card,"ä."+card,"."+card,card+card,
+          card.replace("FN:","\r\nFN:"),card.replace("N:Contact;;;;\r","N:Contact;;;;"))) {
+        bad(invalid.getBytes(UTF_8));
+      }
+      for (var legacy:List.of(card.replace("\r\n","\n"),card.stripTrailing())) {
+        var bytes=legacy.getBytes(UTF_8);
+        bad(bytes);
+        assertThat(Contact.parse(bytes).uid()).isEqualTo("urn:contact");
+        assertThat(ContactQuery.render(select,bytes,version)).contains("FN:Contact");
+      }
+      if ("4.0".equals(version)) {
+        for (var invalid:List.of("a."+card,card.replace("END:","z.END:"),
+            card.replace("VERSION:","\r\nVERSION:"),card+"\r\n",card.replace("FN:","\t\r\nFN:"))) {
+          bad(invalid.getBytes(UTF_8));
+        }
+      }
+    }
+  }
+
   @Test void propertyGrammarAndOppositeVersionExpectations() throws Exception {
     var cases=new HashSet<String>();
     try (var in=new BufferedReader(new InputStreamReader(

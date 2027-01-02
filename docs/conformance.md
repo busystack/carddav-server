@@ -73,6 +73,12 @@ accepting a fixture. A 415 applies to that particular combination of fields,
 parameters and values. For example, BDAY with a full date maps to v3 while
 a partial birthday cannot be represented.
 
+New cards require CRLF after every content line, including END. Older stored
+cards with LF or no final terminator remain readable, searchable and eligible
+for conversion. RFC 2426 §4 permits separate optional groups on BEGIN and END
+and one or more CRLF after each. A projection retains the groups. The v4
+grammar has no grouped envelope, so conversion of such a card returns 415.
+
 The [IANA vCard Elements registry](https://www.iana.org/assignments/vcard-elements/)
 dated 13 January 2026 has 50 property names, 27 parameter names and
 13 value types. The VC4, VCP and VCT rows cover those three sets. The

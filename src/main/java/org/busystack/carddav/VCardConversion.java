@@ -23,8 +23,9 @@ final class VCardConversion {
     try {
       Contact source = Contact.parse(content);
       if (source.version().equals(version)) return content;
-      VCardRules.admit(source, null);
+      VCardRules.stored(source);
       boolean v4 = version.equals("4.0");
+      if (v4 && source.groupedEnvelope()) throw conversion();
       var labels=addressLabels(source,v4);
       List<String> lines = new ArrayList<>();
       lines.add("BEGIN:VCARD");

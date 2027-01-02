@@ -12,7 +12,26 @@ import java.util.Locale;
 import javax.xml.namespace.QName;
 import org.busystack.dav.protocol.DavException;
 
-record Contact(String uid, String version, List<Field> fields) {
+record Contact(String uid, String version, List<Field> fields,
+               String opening, String closing, boolean validLineBreaks) {
+  boolean groupedEnvelope() {
+    return opening.contains(".") || closing.contains(".");
+  }
+
+  // RFC 2426 §4 and RFC 6350 §§3.2–3.3 require CRLF, including after END.
+  // Older stored representations may lack the terminator or use LF only.
+  private static boolean wireBreaks(String text, boolean v4) {
+    if (!text.endsWith("\r\n")) return false;
+    for (int i=0;i<text.length();i++) {
+      char c=text.charAt(i);
+      if (c=='\n') return false;
+      if (c!='\r') continue;
+      if (text.charAt(++i)!='\n') return false;
+      if (v4 && (text.startsWith(" \r\n",i+1)||text.startsWith("\t\r\n",i+1))) return false;
+    }
+    return true;
+  }
+
   static final String NS = "urn:ietf:params:xml:ns:carddav";
   record Field(String name, String raw, String value) {
     boolean matches(String selector) {
@@ -41,11 +60,13 @@ record Contact(String uid, String version, List<Field> fields) {
       if (text.indexOf('\0') >= 0) throw invalid();
       String[] lines = text.replaceAll("\\r?\\n[ \\t]", "").split("\\r?\\n", -1);
       int end = lines.length - 1;
-      if (lines[end].isEmpty()) end--;
-      if (end < 4 || !lines[0].equalsIgnoreCase("BEGIN:VCARD")
-          || !lines[end].equalsIgnoreCase("END:VCARD")) throw invalid();
+      while (end>=0 && lines[end].isEmpty()) end--;
+      if (end < 4 || !lines[0].matches("(?i)(?:[a-z0-9-]+\\.)?BEGIN:VCARD")
+          || !lines[end].matches("(?i)(?:[a-z0-9-]+\\.)?END:VCARD")) throw invalid();
+      int first=1;
+      while (first<end && lines[first].isEmpty()) first++;
       var fields = new ArrayList<Field>();
-      for (int i=1; i<end; i++) {
+      for (int i=first; i<end; i++) {
         String line = lines[i];
         int colon = delimiter(line, ':');
         if (colon < 1 || line.codePoints().anyMatch(cp -> cp < 32 && cp != '\t' || cp == 127))
@@ -63,7 +84,9 @@ record Contact(String uid, String version, List<Field> fields) {
       String version = versions.getFirst().value();
       if (!List.of("3.0","4.0").contains(version))
         throw new DavException(403, card("supported-address-data"));
-      if (version.equals("4.0") && !fields.getFirst().name().equals("VERSION")) throw invalid();
+      boolean v4=version.equals("4.0");
+      if (v4 && (first!=1 || lines.length>end+2 || lines[0].contains(".")
+          || lines[end].contains(".") || !fields.getFirst().name().equals("VERSION"))) throw invalid();
       // Use the library only for the mandatory model. Inline XML and AGENT
       // must go through our bounded parsers before any content-specific decoding.
       var core=new StringBuilder("BEGIN:VCARD\r\nVERSION:").append(version).append("\r\n");
@@ -76,10 +99,11 @@ record Contact(String uid, String version, List<Field> fields) {
       if (model.getVersion() != (version.equals("4.0") ? VCardVersion.V4_0 : VCardVersion.V3_0)
           || model.getFormattedName()==null || identifiers!=0 && model.getUid()==null
           || version.equals("3.0") && model.getStructuredName()==null) throw invalid();
-      if (identifiers==0) return new Contact(null,version,List.copyOf(fields));
+      if (identifiers==0) return new Contact(null,version,List.copyOf(fields),
+          lines[0],lines[end],wireBreaks(text,v4));
       var uid=model.getUid().getValue();
       if (uid==null || uid.isBlank() || uid.getBytes(StandardCharsets.UTF_8).length>1024) throw invalid();
-      return new Contact(uid,version,List.copyOf(fields));
+      return new Contact(uid,version,List.copyOf(fields),lines[0],lines[end],wireBreaks(text,v4));
     } catch (CharacterCodingException | IllegalArgumentException ex) {
       throw invalid();
     }

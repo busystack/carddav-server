@@ -82,24 +82,20 @@ final class ContactQuery {
   }
 
   static String render(Element selection,byte[] content,String version) {
-    String original=new String(content,StandardCharsets.UTF_8);
     String requested=version(selection);
-    if(!requested.equals(version))original=new String(convert(content,requested),StandardCharsets.UTF_8);
+    byte[] representation=requested.equals(version)?content:convert(content,requested);
     var wanted=children(selection,NS,"prop");
-    if(wanted.isEmpty())return original;
+    if(wanted.isEmpty())return new String(representation,StandardCharsets.UTF_8);
+    var card=Contact.parse(representation);
     var result=new ArrayList<String>();
-    result.add("BEGIN:VCARD");
-    for(String line:original.replaceAll("\\r?\\n[ \\t]","").split("\\r?\\n")){
-      int delimiter=Contact.delimiter(line,':');
-      if(delimiter<1)continue;
-      var key=line.substring(0,delimiter).split(";",2)[0];
-      if (key.equalsIgnoreCase("BEGIN") || key.equalsIgnoreCase("END")) continue;
-      for(var property:wanted)if(Contact.matchesName(property.getAttribute("name"),key)){
-        result.add("yes".equals(property.getAttribute("novalue"))?line.substring(0,delimiter+1):line);
+    result.add(card.opening());
+    for (var field:card.fields()) {
+      for (var property:wanted) if(field.matches(property.getAttribute("name"))){
+        result.add(field.raw()+":"+("yes".equals(property.getAttribute("novalue"))?"":field.value()));
         break;
       }
     }
-    result.add("END:VCARD");
+    result.add(card.closing());
     return new String(VCardConversion.fold(result),StandardCharsets.UTF_8);
   }
 

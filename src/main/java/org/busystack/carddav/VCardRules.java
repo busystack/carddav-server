@@ -14,7 +14,13 @@ final class VCardRules {
   static final Set<String> UNIQUE = Set.of("KIND", "N", "BDAY", "ANNIVERSARY", "GENDER", "PRODID", "REV", "CREATED", "LANGUAGE", "BIRTHPLACE", "DEATHPLACE", "DEATHDATE");
 
   static void admit(Contact card, String media) {
+    if (!card.validLineBreaks()) throw invalid();
     admit(card,media,0);
+  }
+
+  // Validate field semantics on already stored cards, including pre-upgrade line endings.
+  static void stored(Contact card) {
+    admit(card,null,0);
   }
 
   private static void admit(Contact card,String media,int depth) {
@@ -109,7 +115,7 @@ final class VCardRules {
       inner.append(c);
     }
     Contact agent=Contact.parse(inner.toString().getBytes(StandardCharsets.UTF_8),true);
-    if (!agent.version().equals("3.0")) throw invalid();
+    if (!agent.validLineBreaks() || !agent.version().equals("3.0")) throw invalid();
     admit(agent,null,depth);
   }
 
