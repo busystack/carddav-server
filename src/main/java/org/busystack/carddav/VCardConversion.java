@@ -113,8 +113,9 @@ final class VCardConversion {
       if (to4 && !type.equals("uri")) throw conversion();
       if (!to4) head.append(";VALUE=uri");
     } else if (name.equals("KEY")) {
-      if (!to4 && !type.equals("text")) throw conversion();
-      if (to4) head.append(";VALUE=text");
+      // KEY defaults to binary in 3.0 and URI in 4.0. Only explicit text maps directly.
+      if (!type.equals("text")) throw conversion();
+      head.append(";VALUE=text");
     } else if (name.equals("TEL") && !to4 && type.equals("uri")) {
       if (!value.matches("(?i)tel:[+0-9().-]+")) throw conversion();
       value = value.substring(4);

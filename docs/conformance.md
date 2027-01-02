@@ -22,6 +22,12 @@ device credential, local PKCE and real-provider scenarios independently.
 test methods. TEST_DEFINED identifies an executable assertion. A particular source
 revision must supply its own Surefire and Failsafe results and common artifact pin.
 
+The DAV root, principal collection, individual principal, address book home,
+book and contact expose the access-control token on OPTIONS. Only the book
+advertises the ACL method and synchronization report. The HTTPS test
+`accessControlDiscoveryCoversTheDavNamespaceWithoutExtendingAclWrites`
+checks this distinction under RFC 3744 §7.2.
+
 ## Address data and query decisions
 
 `Contact` keeps unfolded field syntax separate from submitted octets. ez-vcard
@@ -40,13 +46,17 @@ its own href and error. It does not discard results for other contacts.
 | URL, SOURCE, IMPP, FBURL, CALADRURI, CALURI | Retain URI with v4 comma escaping. | Undo URI comma escaping. |
 | BDAY, REV | Convert complete ISO dates and times to basic syntax. Reject fractional seconds or a date-only revision. | Accept complete dates and times. Mark a birthday with time as date-time. Reject partial or textual birthdays. |
 | TEL | Keep telephone text. | Keep text or simple tel URI number. Reject unsupported URI schemes and parameters. |
-| PHOTO, SOUND, LOGO, KEY | Map URI media and text keys. Reject unsupported binary encodings and media types. | Mark URI media with VALUE=uri. Reject non-text keys. |
+| PHOTO, SOUND, LOGO | Map URI media. Reject unsupported binary encodings and media types. | Mark URI media with VALUE=uri. |
+| KEY | The v3 default is binary. Inline binary requires ENCODING=b. Only explicit text maps to VALUE=text. | The v4 default is URI. Only explicit text maps to VALUE=text in v3. |
+| CHARSET, ENCODING | Accept UTF-8 in the HTTP Content-Type. Reject inline CHARSET and conflicts between ENCODING=b and VALUE. | Neither parameter is allowed on a v4 property. |
 | CLASS, NAME, PROFILE, LABEL, SORT-STRING, MAILER, AGENT | Reject conversion. No lossless target mapping is implemented. | Outside the common mapping. |
 | KIND, MEMBER, RELATED, CLIENTPIDMAP, JSPROP, all other non-X properties outside the allowlist | Reject conversion. | Reject conversion. |
 | TYPE, PREF, LANGUAGE | Preserve supported tokens and language. Map TYPE=pref to PREF=1. Reject obsolete ADR type values. | Preserve supported tokens and language. Only PREF=1 on ADR, TEL or EMAIL maps to TYPE=PREF. |
 | PID, ALTID, JSCOMPS, SORT-AS and other unhandled non-X parameters | Reject conversion. | Reject conversion. |
 | X- properties and parameters | Preserve occurrences and parameter lists when escaping is compatible. | Same. Reject nonportable parameter escapes. |
 
+For v3 EMAIL the optional PREF flag follows the email type. A v4 EMAIL with
+multiple distinct types cannot preserve them all in that representation.
 Every output is re-admitted in the target grammar before computing its validator.
 [Verified RFC 6350 corrections](https://www.rfc-editor.org/errata/rfc6350)
 include 3086 (alternative ANNIVERSARY text), 3484 (no offset on truncated

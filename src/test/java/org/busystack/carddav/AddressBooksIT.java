@@ -782,6 +782,22 @@ class AddressBooksIT {
   }
 
   @Test
+  void accessControlDiscoveryCoversTheDavNamespaceWithoutExtendingAclWrites() throws Exception {
+    String book=home+"options/",member=book+"contact.vcf";
+    createBook(book);
+    assertThat(sendAs("PUT",member,contact("options"),aliceAuth).statusCode()).isEqualTo(201);
+    for (String target:List.of("/",home,"/principals/","/principals/"+alice+"/",book,member)) {
+      var reply=sendAs("OPTIONS",target,"",aliceAuth);
+      assertThat(reply.statusCode()).as(target).isEqualTo(200);
+      var dav=List.of(reply.headers().firstValue("DAV").orElseThrow().split(",\\s*"));
+      assertThat(dav).as(target).contains("1","access-control","addressbook");
+      var allow=List.of(reply.headers().firstValue("Allow").orElseThrow().split(",\\s*"));
+      assertThat(allow.contains("ACL")).as(target).isEqualTo(target.equals(book));
+      assertThat(dav.contains("sync-collection")).as(target).isEqualTo(target.equals(book));
+    }
+  }
+
+  @Test
   void effectiveAndGrantedPrivilegesExcludeAbstractLeaves() throws Exception {
     String book=home+"rights/",member=book+"entry.vcf";
     createBook(book);

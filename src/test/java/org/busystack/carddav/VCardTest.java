@@ -98,6 +98,25 @@ class VCardTest {
     });
   }
 
+  @Test void legacyEncodingAndEmailParametersMatchTheDeclaredValue() {
+    for (String bad : List.of("NOTE;CHARSET=UTF-8:hello","KEY:QUJD","KEY;ENCODING=b;VALUE=text:QUJD",
+        "PHOTO;VALUE=uri;ENCODING=b:https://example.org/a","EMAIL;TYPE=work,home:a@b",
+        "EMAIL;TYPE=PREF,internet:a@b","EMAIL;TYPE=home,PREF,work:a@b"))
+      invalid("3.0",bad);
+    var text=source("3.0","KEY;VALUE=text:sample\\;value\r\nEMAIL;TYPE=internet,pref:a@b");
+    VCardRules.admit(Contact.parse(text),"text/vcard;version=3.0;charset=UTF-8");
+    var modern=ContactQuery.convert(text,"4.0");
+    var legacy=ContactQuery.convert(modern,"3.0");
+    for (var bytes : List.of(modern,legacy)) {
+      var contact=Contact.parse(bytes);
+      var key=contact.fields().stream().filter(f->f.name().equals("KEY")).findFirst().orElseThrow();
+      assertThat(key.raw()).isEqualTo("KEY;VALUE=text");
+      assertThat(VCardValues.search(key,contact.version().equals("4.0"))).containsExactly("sample;value");
+    }
+    failure("3.0","KEY;ENCODING=b:QUJD","4.0");
+    failure("4.0","KEY:https://example.org/key","3.0");
+  }
+
   @Test void parameterEscapingAndTypeScopeDependOnVersion() {
     var v3=valid("3.0","NOTE;X-TAG=abc^nxyz:one");
     var v4=valid("4.0","NOTE;X-TAG=abc^nxyz:one");

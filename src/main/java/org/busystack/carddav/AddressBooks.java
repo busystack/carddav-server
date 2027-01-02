@@ -114,8 +114,8 @@ class AddressBooks {
       if (member) allow+=", GET, HEAD, PUT";
       response.setHeader("Allow",allow);
       if (request.getMethod().equals("OPTIONS")) {
-        String dav="1, addressbook, extended-mkcol";
-        if (book || member) dav+=", access-control";
+        // RFC 3744 §7.2 applies to the entire DAV namespace. Allow remains resource-specific.
+        String dav="1, addressbook, extended-mkcol, access-control";
         if (book) dav+=", sync-collection";
         response.setHeader("DAV",dav);
       }

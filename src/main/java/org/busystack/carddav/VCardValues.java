@@ -48,7 +48,7 @@ final class VCardValues {
       case "BDAY" -> List.of("date","date-time");
       case "REV" -> List.of("date-time","date");
       case "PHOTO","LOGO","SOUND" -> List.of("binary","uri");
-      case "KEY" -> List.of("text","binary");
+      case "KEY" -> List.of("binary","text");
       case "TEL" -> List.of("phone-number","text");
       case "TZ" -> List.of("utc-offset","text");
       case "AGENT" -> List.of("vcard","uri","text");
@@ -68,10 +68,11 @@ final class VCardValues {
       kind = raw.contains("T") ? "date-time" : "date";
     if (!allowed.isEmpty() && !allowed.contains(kind)) throw invalid();
     if (params.containsKey("VALUE") && !kind.matches("[a-zA-Z0-9-]+")) throw invalid();
-    if (params.containsKey("CHARSET") && (v4 || !"UTF-8".equalsIgnoreCase(params.get("CHARSET").getFirst())))
-      throw invalid();
-    if (params.containsKey("ENCODING") && (v4 || !"b".equalsIgnoreCase(params.get("ENCODING").getFirst())))
-      throw invalid();
+    // RFC 2426 §§2.4.1, 3.7.2, 5. Charset belongs on the MIME envelope.
+    // An explicit value type must agree with the inline binary encoding.
+    if (params.containsKey("CHARSET")) throw invalid();
+    if (params.containsKey("ENCODING") && (v4 || !kind.equals("binary")
+        || !"b".equalsIgnoreCase(params.get("ENCODING").getFirst()))) throw invalid();
     if (params.containsKey("CALSCALE") && (!kind.equals("date-and-or-time") || raw.startsWith("T")))
       throw invalid();
     if (params.containsKey("SORT-AS") && !Set.of("N","ADR","ORG").contains(name)) throw invalid();
@@ -89,6 +90,11 @@ final class VCardValues {
     }
 
     if (!v4) {
+      // RFC 2426 §4 permits one email type followed by an optional PREF.
+      var emailTypes=params.getOrDefault("TYPE",List.of());
+      if (name.equals("EMAIL") && (emailTypes.size()>2 || emailTypes.size()==2
+          && (!"pref".equalsIgnoreCase(emailTypes.get(1)) || "pref".equalsIgnoreCase(emailTypes.getFirst()))))
+        throw invalid();
       if (name.equals("N") && VCardRules.components(raw)>5
           || name.equals("ADR") && VCardRules.components(raw)>7) throw invalid();
       if (name.equals("GEO") && !raw.matches("[+-]?[0-9]+(?:\\.[0-9]+)?;[+-]?[0-9]+(?:\\.[0-9]+)?"))
