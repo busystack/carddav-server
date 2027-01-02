@@ -137,6 +137,20 @@ The Java model is never serialized over authoritative data. Each projected
 cross-version request converts the whole object first. A 415 member failure has
 its own href and error. It does not discard results for other contacts.
 
+RFC 2426 §2.3 and RFC 6350 §5.2 restrict comma lists of predefined
+values to N, NICKNAME, ADR and CATEGORIES. An escaped comma or the
+fractional part of a legacy time is part of one value. An explicitly
+typed extension obeys its declared scalar grammar. Earlier stored numeric
+lists remain searchable by individual value. Legacy integers can exceed
+the v4 signed 64-bit limits. A conversion must reject that overflow.
+
+SOURCE protocol contexts must agree with the URI scheme. HTTP and LDAP
+also cover HTTPS and LDAPS respectively. Private extension contexts pass
+through without interpreting the protocol. Geo URIs follow RFC 5870 §§3.3–3.4.
+Validation compares WGS84 angles as decimals without rounding. Unknown
+coordinate reference systems remain opaque and cannot be converted to
+a v3 coordinate pair.
+
 | Source field or parameter | v3 to v4 | v4 to v3 |
 | --- | --- | --- |
 | VERSION, FN, N, ADR | Place VERSION first. Keep formatted text, group, order and components. Pad omitted trailing name and address components. | Preserve ordinary components. Add an empty structured name only if absent. Reject extended components. |
@@ -153,7 +167,7 @@ its own href and error. It does not discard results for other contacts.
 | CHARSET, ENCODING | Accept UTF-8 in the HTTP Content-Type. Reject inline CHARSET and conflicts between ENCODING=b and VALUE. | Neither parameter is allowed on a v4 property. |
 | CLASS, NAME, PROFILE, SORT-STRING, MAILER, AGENT, CAPURI | Reject conversion. No lossless target mapping is implemented. | Outside the common mapping. |
 | KIND, MEMBER, RELATED, CLIENTPIDMAP, JSPROP, all other non-X properties outside the allowlist | Reject conversion. | Reject conversion. |
-| TYPE, PREF, LANGUAGE | Preserve supported tokens and language. Map TYPE=pref to PREF=1. Reject obsolete ADR type values. | Preserve supported tokens and language. Only PREF=1 on ADR, TEL or EMAIL maps to TYPE=PREF. |
+| TYPE, PREF, LANGUAGE | Preserve supported tokens and language. Map TYPE=pref to PREF=1. Reject obsolete ADR type values. | Preserve supported tokens and language. Only rank 1 (1 or 01) on ADR, TEL or EMAIL maps to TYPE=PREF. |
 | PID, ALTID, JSCOMPS, SORT-AS and other unhandled non-X parameters | Reject conversion. | Reject conversion. |
 | X- properties and parameters | Preserve occurrences and parameter lists when escaping is compatible. | Preserve literal carets, reject embedded quotes or line breaks that v3 cannot encode. |
 
@@ -204,7 +218,7 @@ contacts. Depth 0 COPY has no descendant work.
 | [RFC 6868 §3](https://www.rfc-editor.org/rfc/rfc6868#section-3), [RFC 9554](https://www.rfc-editor.org/rfc/rfc9554), [RFC 9555](https://www.rfc-editor.org/rfc/rfc9555), [RFC 9982](https://www.rfc-editor.org/rfc/rfc9982) | Parameter matching decodes caret sequences. The original data and same-version projections preserve additional N and ADR components, PRONOUNS and JSCOMPS. The optional JSContact UID rule does not remove the CardDAV UID requirement. | groupedFiltersProjectionAndExtendedVcardFieldsKeepTheWholeObjectValidator |
 | [RFC 6352 §§5.1.1,8.7.2](https://datatracker.ietf.org/doc/html/rfc6352#section-5.1.1) | VCardConversion refuses downgrades that would drop group membership or extended name and address components. A conversion failure produces 415 with supported-address-data-conversion on GET or the individual DAV response. Other requested cards remain usable. | failedConversionsStayLocalToOneResponseAndKeepTheSourceIntact |
 | [RFC 6350 §§5.3, 5.5, 5.9 and 6.7.7](https://www.rfc-editor.org/rfc/rfc6350#section-5.5) | VCardRules checks the preference range, positive PID components, source mappings including forward references, absolute mapping URIs and SORT-AS component counts. It compares source numbers independently of leading zeroes. | sourceIdentifiersAndPreferencesAreValidatedAcrossTheEntireCard |
-| [RFC 9555 §§3.2–3.3](https://datatracker.ietf.org/doc/html/rfc9555#section-3.2), [RFC 9982 §6](https://www.rfc-editor.org/rfc/rfc9982) | ConversionMetadata checks quoted JSPTR, pointer escapes, compact JSON, JSCOMPS positions, separators and component counts after excluding the compatibility copies. A downgrade that would lose these fields fails with 415. This service preserves the metadata without applying a JSContact patch. | conversionMetadataSurvivesFoldingProjectionAndRejectedReplacement |
+| [RFC 9555 §§3.2–3.3](https://datatracker.ietf.org/doc/html/rfc9555#section-3.2), [RFC 9982 §6](https://www.rfc-editor.org/rfc/rfc9982) | ConversionMetadata checks quoted JSPTR, pointer escapes, conflicting paths, references inside standard arrays, compact JSON and unique object keys, JSCOMPS positions, separators and component counts after excluding the compatibility copies. A downgrade that would lose these fields fails with 415. This service preserves the metadata without applying a JSContact patch. | conversionMetadataSurvivesFoldingProjectionAndRejectedReplacement |
 | [RFC 6350 §§5.4,6.6.5,10.1](https://datatracker.ietf.org/doc/html/rfc6350#section-5.4) | VCardRules checks UTF-8 and media version, counts alternate structured names by ALTID and requires group kind for MEMBER. Rejected replacements leave bytes, ETag and sync token unchanged. | mediaParametersAndCardinalityAreCheckedBeforeUpdatingTheVersion |
 
 ## CardDAV discovery and report decisions

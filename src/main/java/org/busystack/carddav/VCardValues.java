@@ -63,7 +63,7 @@ final class VCardValues {
     var allowed = types(name,v4);
     var kind = valueType(params,allowed,v4);
     if (!v4 && !params.containsKey("VALUE") && (name.equals("REV") || name.equals("BDAY")))
-      kind = raw.contains("T") ? "date-time" : "date";
+      kind = raw.contains("T") || raw.contains("t") ? "date-time" : "date";
     VCardParameters.validate(name,kind,params,v4,!allowed.isEmpty() || name.equals("CLIENTPIDMAP") || name.equals("GEO"));
     if (!allowed.isEmpty() && !allowed.contains(kind)) throw invalid();
     if (params.containsKey("VALUE") && !kind.matches("[a-zA-Z0-9-]+")) throw invalid();
@@ -96,8 +96,19 @@ final class VCardValues {
         throw invalid();
       if (name.equals("N") && VCardRules.components(raw)>5
           || name.equals("ADR") && VCardRules.components(raw)>7) throw invalid();
-      if (name.equals("GEO") && !raw.matches("[+-]?[0-9]+(?:\\.[0-9]+)?;[+-]?[0-9]+(?:\\.[0-9]+)?"))
-        throw invalid();
+      if (name.equals("GEO")) {
+        String[] pair=raw.split(";",3);
+        if (pair.length!=2 || !angle(pair[0],90) || !angle(pair[1],180)) throw invalid();
+      }
+      if (name.equals("SOURCE") && params.containsKey("CONTEXT")) {
+        String context=params.get("CONTEXT").getFirst().toLowerCase(Locale.ROOT);
+        String prefix=raw.split(":",2)[0].toLowerCase(Locale.ROOT);
+        // RFC 2425 §6.1. Protocol contexts also cover their secured schemes.
+        // No semantics can be inferred for a private extension context.
+        if (!context.startsWith("x-") && !context.equals(prefix)
+            && !(context.equals("ldap") && prefix.equals("ldaps"))
+            && !(context.equals("http") && prefix.equals("https"))) throw invalid();
+      }
       if (name.equals("PROFILE") && !raw.equalsIgnoreCase("VCARD")) throw invalid();
       if (name.equals("CLASS") && !raw.matches("[A-Za-z0-9-]+")) throw invalid();
     } else {
@@ -106,13 +117,8 @@ final class VCardValues {
           || VCardRules.components(raw)>2)) throw invalid();
     }
 
-    if (allowed.isEmpty() && Set.of("date","time","date-time","date-and-or-time","integer","float").contains(kind)
-        && raw.indexOf(',')>=0 && v4) {
-      for (String item:raw.split(",",-1))
-        validate(new Contact.Field(name,field.raw(),item),params,true);
-      return;
-    }
-
+    // RFC 2426 §2.3 and RFC 6350 §5.2 narrow the generic value-list grammar
+    // to N, NICKNAME, ADR and CATEGORIES. Parse a declared scalar once.
     switch (kind) {
       case "uri" -> {
         if (!absoluteUri(raw,v4)) throw invalid();
@@ -125,6 +131,8 @@ final class VCardValues {
       }
       case "integer" -> {
         if (!raw.matches("[+-]?[0-9]+")) throw invalid();
+        // RFC 2425 §5.8.4 has no machine-word limit. RFC 6350 §4.5 has one.
+        if (!v4) return;
         try { Long.parseLong(raw); }
         catch (NumberFormatException outOfRange) { throw invalid(); }
       }
@@ -159,14 +167,71 @@ final class VCardValues {
   static boolean absoluteUri(String value,boolean v4) {
     try {
       // RFC 6350 errata 3845 and 3846. Unescape URI commas, never split them.
-      return value.chars().allMatch(c -> c<128) &&
-          java.net.URI.create(v4 ? value.replace("\\,",",") : value).isAbsolute();
+      String text=v4 ? value.replace("\\,",",") : value;
+      if (!text.chars().allMatch(c -> c<128)) return false;
+      var uri=java.net.URI.create(text);
+      return uri.isAbsolute() && (!uri.getScheme().equalsIgnoreCase("geo") || geo(text.substring(4)));
     } catch (IllegalArgumentException malformed) { return false; }
+  }
+
+  // Compare decimal degrees without rounding a fraction just beyond a pole
+  // or the date line into a valid value. Leading zeroes do not change a limit.
+  private static boolean angle(String raw,int maximum) {
+    if (!raw.matches("[+-]?[0-9]+(?:\\.[0-9]+)?")) return false;
+    int degrees=0;
+    for (int i=raw.charAt(0)=='+'||raw.charAt(0)=='-'?1:0;i<raw.length();i++) {
+      if (raw.charAt(i)=='.') return degrees<maximum || raw.substring(i+1).matches("0+");
+      degrees=10*degrees+raw.charAt(i)-'0';
+      if (degrees>maximum) return false;
+    }
+    return true;
+  }
+
+  // RFC 5870 §§3.3–3.4. Do not interpret a non-WGS84 CRS as latitude and longitude.
+  private static boolean geo(String path) {
+    String[] parts=path.split(";",-1);
+    String[] point=parts[0].split(",",4);
+    if (point.length<2 || point.length>3) return false;
+    for (String c:point) if (!c.matches("-?[0-9]+(?:\\.[0-9]+)?")) return false;
+    int next=1;
+    boolean wgs84=true;
+    if (next<parts.length && parts[next].regionMatches(true,0,"crs=",0,4)) {
+      String crs=parts[next++].substring(4);
+      if (!crs.matches("[a-zA-Z0-9-]+")) return false;
+      wgs84=crs.equalsIgnoreCase("wgs84");
+    }
+    if (next<parts.length && parts[next].regionMatches(true,0,"u=",0,2)
+        && !parts[next++].substring(2).matches("[0-9]+(?:\\.[0-9]+)?")) return false;
+    for (;next<parts.length;next++) {
+      var pair=parts[next].split("=",2);
+      if (!pair[0].matches("[a-zA-Z0-9-]+") || pair[0].equalsIgnoreCase("u")
+          || pair[0].equalsIgnoreCase("crs")) return false;
+      // URI.create already checked every percent escape.
+      if (pair.length==2 && !pair[1].matches("[a-zA-Z0-9_.!~*'()\\[\\]:&+$%-]+")) return false;
+    }
+    return !wgs84 || angle(point[0],90) && angle(point[1],180);
   }
 
   private static void language(String value) {
     try { new Locale.Builder().setLanguageTag(value); }
     catch (IllformedLocaleException malformed) { throw invalid(); }
+    // RFC 5646 §§2.2.5–2.2.6. The Java builder can normalize away a duplicate
+    // extension singleton. Only compare variants and singleton keys, never
+    // free-form private-use subtags or values inside an extension.
+    String[] parts=value.toLowerCase(Locale.ROOT).split("-");
+    if (parts[0].equals("x") || parts[0].equals("i")) return;
+    Set<String> seen=new HashSet<>();
+    boolean extension=false;
+    for (int i=1;i<parts.length;i++) {
+      String subtag=parts[i];
+      if (subtag.equals("x")) break;
+      if (subtag.length()==1) {
+        if (!seen.add(subtag)) throw invalid();
+        extension=true;
+      } else if (!extension && (subtag.length()>=5
+          || subtag.length()==4 && Character.isDigit(subtag.charAt(0))) && !seen.add(subtag))
+        throw invalid();
+    }
   }
 
   private static String valueType(Map<String,List<String>> params,List<String> allowed,boolean v4) {
@@ -186,6 +251,7 @@ final class VCardValues {
     var kind = valueType(VCardRules.parameters(field.raw(),v4),types(field.name(),v4),v4);
     return switch (kind) {
       case "text","phone-number","" -> decoded(field,false,v4);
+      // Retain the logical search values of previously stored extension lists.
       case "date","time","date-time","date-and-or-time","integer","float" ->
           v4 ? List.of(field.value().split(",",-1)) : List.of(field.value());
       case "uri" -> List.of(v4 ? field.value().replace("\\,",",") : field.value());
@@ -237,9 +303,10 @@ final class VCardValues {
   private static final Pattern NOTRUNC = Pattern.compile(CLOCK+ZONE);
   private static final Pattern COMPLETE = Pattern.compile(HOUR+MIN+SEC+ZONE);
   private static final Pattern OLD_TIME = Pattern.compile(HOUR+":?"+MIN+":?"+SEC+
-      "(?:,[0-9]+)?(?:Z|[+-]"+HOUR+":?"+MIN+")?");
+      "(?:,[0-9]+)?(?:[Zz]|[+-]"+HOUR+":?"+MIN+")?");
 
   static void date(String raw, String kind, boolean v4) {
+    if (!v4) raw=raw.replace('t','T');
     int split = raw.indexOf('T');
     String date = split<0 ? raw : raw.substring(0,split);
     String time = split<0 ? "" : raw.substring(split+1);

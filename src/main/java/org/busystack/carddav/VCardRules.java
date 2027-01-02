@@ -38,7 +38,8 @@ final class VCardRules {
     }
     boolean v4 = "4.0".equals(card.version());
     var relationships=new VCardParameters.Relationships();
-    Map<String,String> alternatives = new HashMap<>();
+    var metadata=new ConversionMetadata();
+    Map<String,List<String>> alternatives = new HashMap<>();
     Set<String> sources = new HashSet<>();
     Set<String> references = new HashSet<>();
     boolean group = false, members = false;
@@ -68,20 +69,16 @@ final class VCardRules {
         int split = field.value().indexOf(';');
         if (split < 1) throw invalid();
         if (!sources.add(positive(field.value().substring(0, split)))) throw invalid();
-        try {
-          if (!java.net.URI.create(field.value().substring(split + 1)).isAbsolute()) throw invalid();
-        } catch (IllegalArgumentException malformed) {
-          throw invalid();
-        }
+        if (!VCardValues.absoluteUri(field.value().substring(split+1),true)) throw invalid();
       }
-      ConversionMetadata.validate(field, params);
+      metadata.validate(field, params);
       if (UNIQUE.contains(field.name())) {
         var ids = params.getOrDefault("ALTID", List.of());
         if (ids.size() > 1) throw invalid();
-        String id = ids.isEmpty() ? "" : ids.getFirst();
-        String prior = alternatives.putIfAbsent(field.name(), id);
-        // RFC 6350 §5.4 counts alternative representations as one instance.
-        if (prior != null && (id.isEmpty() || !prior.equals(id))) throw invalid();
+        var prior = alternatives.putIfAbsent(field.name(), ids);
+        // RFC 6350 §5.4. A present opaque ALTID can be empty. An omitted
+        // parameter never identifies an alternative, even to another omission.
+        if (prior != null && (ids.isEmpty() || !prior.equals(ids))) throw invalid();
       }
       switch (field.name()) {
         case "KIND" -> group = "group".equalsIgnoreCase(field.value());
@@ -168,8 +165,9 @@ final class VCardRules {
       if (c == '"') quoted = !quoted;
       if (quoted) continue;
       if (name == null && c == '=') {
-        name = raw.substring(start,i).toUpperCase(Locale.ROOT);
-        if (!name.matches("[A-Z0-9-]+")) throw invalid();
+        name = raw.substring(start,i);
+        if (!name.matches("[a-zA-Z0-9-]+")) throw invalid();
+        name = name.toUpperCase(Locale.ROOT);
         start = i + 1;
       } else if (c == ',' || c == ';') {
         if (name == null) throw invalid();

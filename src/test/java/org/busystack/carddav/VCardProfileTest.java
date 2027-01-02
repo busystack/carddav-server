@@ -103,6 +103,113 @@ class VCardProfileTest {
         .isInstanceOfSatisfying(DavException.class,e->assertThat(e.status()).isEqualTo(403));
   }
 
+  @Test void legacySourceContextAndValueRestrictionsSurviveVersionChanges() {
+    for (String context:List.of("LDAP:LDAP","ldap:ldaps","http:HTTPS","FTP:ftp","x-dir:https"))
+      valid("3.0","SOURCE;CONTEXT="+context+"://example.com/feed");
+    for (String bad:List.of("SOURCE;CONTEXT=LDAP:https://example.com",
+        "SOURCE;CONTEXT=HTTP:ldap://example.com","SOURCE;CONTEXT=foo:bar:missing",
+        "X-V;VALUE=integer:1,2","X-V;VALUE=date:20240229,20240301",
+        "X-V;VALUE=float:1.5,2.5","X-V;VALUE=boolean:true,false","NOTE;X-ſ=abc:one"))
+      bad(source("3.0",bad));
+    bad(source("4.0","NOTE;X-ı=abc:one"));
+    var cases=Map.of("X-D;VALUE=date:2000-02-29","X-D;VALUE=date:20000229",
+        "X-D;VALUE=date-time:1996-10-12t15:04:05-03:30","X-D;VALUE=date-time:19961012T150405-0330",
+        "X-T;VALUE=time:12:12:12z","X-T;VALUE=time:121212Z",
+        "X-Z;VALUE=utc-offset:-04:30","X-Z;VALUE=utc-offset:-0430",
+        "REV:1996-10-12t15:04:05z","REV:19961012T150405Z");
+    for (var pair:cases.entrySet()) {
+      var modern=ContactQuery.convert(source("3.0",pair.getKey()),"4.0");
+      assertThat(new String(modern,UTF_8)).contains("\r\n"+pair.getValue()+"\r\n");
+      var legacy=ContactQuery.convert(modern,"3.0");
+      assertThat(ContactQuery.convert(legacy,"4.0")).isEqualTo(modern);
+    }
+    for (String extra:List.of("X-T;VALUE=time:12:12:12,45","X-D;VALUE=date-time:2012-12-01T12:12:12,45",
+        "X-N;VALUE=integer:9223372036854775808","SOURCE;CONTEXT=LDAP:ldap://example.com/")) {
+      valid("3.0",extra);
+      assertThatThrownBy(()->ContactQuery.convert(source("3.0",extra),"4.0"))
+          .isInstanceOfSatisfying(DavException.class,e->assertThat(e.status()).isEqualTo(415));
+    }
+    String pref=new String(ContactQuery.convert(source("4.0","EMAIL;PREF=01:a@b"),"3.0"),UTF_8);
+    assertThat(pref).contains("EMAIL;TYPE=internet,PREF:a@b");
+  }
+
+  @Test void geographicBoundsAndParameterOrderAreExact() {
+    for (String ok:List.of("90,180","-90.00,-180.0","0008.2,00003.1,10;CRS=WGS84;U=2.5",
+        "1,2;u=0;foo=test%20data;foo","-145,270;crs=x-test"))
+      valid("4.0","GEO:gEO:"+ok);
+    for (String bad:List.of("91,0","0,-180.000000000000000001","1,180.1,0;crs=wgs84",
+        "90.0000000000000000001,0","1","1,2,3,4","1,2,",",2","1,+2","1,2;u=-3","1,2;u=",
+        "1,2;u=1;U=2","1,2;foo;crs=WGS84","1,2;u=1;crs=wgs84","1,2;crs=",
+        "1,2;crs=wgs84;CRS=wrong","1,2;foo=bad/value","1,2;bad=")) {
+      bad(source("4.0","GEO:geo:"+bad));
+      bad(source("4.0","ADR;GEO=\"geo:"+bad+"\":;;Road;;;;"));
+    }
+    for (String bad:List.of("-90.0000000000000000001;1","90;180.000000000000000001","+91;0","0;-181"))
+      bad(source("3.0","GEO:"+bad));
+    valid("3.0","GEO:+090;-000180.000");
+    valid("4.0","CLIENTPIDMAP:1;urn:example:a\\,b");
+    bad(source("4.0","CLIENTPIDMAP:1;urn:example:雪"));
+  }
+
+  @Test void explicitLanguagesAndAlternativesRespectOpaqueIdentity() {
+    for (String tag:List.of("zh-Hant-TW","de-CH-1901","sl-rozaj-biske-1994","x-private-private",
+        "en-a-foo-b-foo-x-a-a","i-klingon","en-GB-oed")) {
+      valid("4.0","LANG:"+tag);
+      valid("3.0","NOTE;LANGUAGE="+tag+":One");
+    }
+    for (String tag:List.of("de-1996-1996","sl-rozaj-ROZAJ","en-u-currency-U-other",
+        "en-A-foo-a-bar","en--GB","en-","a","x-")) {
+      bad(source("4.0","LANG:"+tag));
+      bad(source("4.0","NOTE;LANGUAGE="+tag+":One"));
+    }
+    valid("4.0","BDAY;ALTID=:20010101\r\nBDAY;ALTID=\"\";VALUE=text:First day of the year");
+    for (String extra:List.of("BDAY:20010101\r\nBDAY;ALTID=:20010102",
+        "BDAY;ALTID=:20010101\r\nBDAY:20010102","BDAY;ALTID=1:20010101\r\nBDAY;ALTID=01:20010102",
+        "X-D;VALUE=date:20010101,20020202","X-F;VALUE=float:1.5,2.5",
+        "X-T;VALUE=time:121212,12","X-N;VALUE=integer:1,2")) bad(source("4.0",extra));
+    for (String version:List.of("3.0","4.0"))
+      valid(version,"CATEGORIES:a,b\r\nNICKNAME:A,B\r\nADR:;;A,B;;;;");
+  }
+
+  @Test void groupedTimestampsPreserveEveryDateAndOffsetComponent() {
+    var dates=Map.of("2000-02-29","20000229","2024-12-31","20241231","2100-03-01","21000301");
+    var zones=Map.of("","","z","Z","+05:45","+0545","-03:30","-0330");
+    for (String group:List.of("","A.","work-2.")) {
+      for (String key:List.of("REV","BDAY")) {
+        String before=group+key+(key.equals("BDAY")?";VALUE=date-time":"")+":";
+        for (var date:dates.entrySet()) {
+          for (var zone:zones.entrySet()) {
+            String wire=before+date.getKey()+"t12:59:01"+zone.getKey();
+            String expected=date.getValue()+"T125901"+zone.getValue();
+            var modern=ContactQuery.convert(source("3.0",wire),"4.0");
+            assertThat(new String(modern,UTF_8).lines()).containsOnlyOnce(group+key+":"+expected);
+            var classic=ContactQuery.convert(modern,"3.0");
+            assertThat(new String(classic,UTF_8).lines()).containsOnlyOnce(before+expected);
+          }
+        }
+        for (String invalid:List.of("1900-02-29T00:00:00","2100-02-29T23:00:00",
+            "2000-02-29T24:00:00","2024-12-31T23:59:00+00:60"))
+          bad(source("3.0",before+invalid));
+      }
+    }
+  }
+
+  @Test void patchTargetsDoNotOverlapOrTraverseStandardArrays() {
+    String format="JSPROP;JSPTR=\"%s\":true";
+    valid("4.0",String.join("\r\n",List.of(format.formatted("a"),format.formatted("ab"),
+        format.formatted("a~1b"),format.formatted("phones/1/x"),format.formatted("phones/1/y"))));
+    for (String path:List.of("name/components/0/value","addresses/home/components/1",
+        "/organizations/company/units/1","anniversaries/birth/place/components/0","a~2b"))
+      bad(source("4.0",format.formatted(path)));
+    for (String path:List.of("example.com:item","/example.com:item","example.com:item/child")) {
+      String a=format.formatted("example.com:item"), b="Other."+format.formatted(path);
+      bad(source("4.0",a+"\r\n"+b));
+      bad(source("4.0",b+"\r\n"+a));
+    }
+    bad(source("4.0","JSPROP;JSPTR=\"test\":{\"a\":1\\,\"a\":2}"));
+    valid("4.0","JSPROP;JSPTR=\"test\":{\"a\":1\\,\"b\":2}");
+  }
+
   @Test void typedExtensionsAndModernParameterRelationships() {
     for (String ok:List.of("SOCIALPROFILE;SERVICE-TYPE=Example;VALUE=text:Alice",
         "IMPP;USERNAME=Alice;SERVICE-TYPE=XMPP:xmpp:a@b","GRAMGENDER;LANGUAGE=en:feminine\r\nGRAMGENDER;LANGUAGE=de:neuter",
@@ -141,7 +248,10 @@ class VCardProfileTest {
         agent.replace("FN\\:Ann Agent\\n",""),agent.replace("\\;",";"),agent.replace("\\:"," :")))
       bad(source("3.0",malformed));
     String values="-9223372036854775808,+9223372036854775807";
-    var numbers=valid("4.0","X-COUNT;VALUE=integer:"+values);
+    for (String endpoint:values.split(",")) valid("4.0","X-COUNT;VALUE=integer:"+endpoint);
+    byte[] historical=source("4.0","X-COUNT;VALUE=integer:"+values);
+    var numbers=Contact.parse(historical);
+    bad(historical);
     assertThat(VCardValues.search(numbers.fields().getLast(),true)).containsExactly("-9223372036854775808","+9223372036854775807");
     for (String bad:List.of("9223372036854775808","-9223372036854775809","1,","1,2.3"))
       bad(source("4.0","X-COUNT;VALUE=integer:"+bad));

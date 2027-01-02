@@ -140,7 +140,7 @@ final class VCardConversion {
           }
         }
         case "PREF" -> {
-          if (to4 || !values.equals(List.of("1"))
+          if (to4 || !Set.of("1","01").contains(values.getFirst())
               || !Set.of("ADR","TEL","EMAIL").contains(name)) throw conversion();
           // Add PREF last, as required by the v3 EMAIL grammar.
         }
@@ -178,10 +178,7 @@ final class VCardConversion {
       else if (!type.equals("text")) value = value.replace("\\,",",").replace(",", "\\,").replace(";", "\\;");
     } else if (name.equals("BDAY") || name.equals("REV")) {
       if (to4) {
-        // Extended ISO punctuation is valid in v3 only. Never truncate fractions.
-        if (value.contains(",")) throw conversion();
-        value = value.substring(0, value.contains("T") ? value.indexOf('T') : value.length())
-            .replace("-","") + (value.contains("T") ? value.substring(value.indexOf('T')).replace(":","") : "");
+        value=basicDate(value);
       } else {
         if (type.equals("text") || !value.matches("[0-9]{8}(T[0-9]{6}(Z|[+-][0-9]{4})?)?"))
           throw conversion();
@@ -217,7 +214,16 @@ final class VCardConversion {
       if (!value.matches("(?i)tel:[+0-9().-]+")) throw conversion();
       value = value.substring(4);
     } else if (!type.isEmpty()) {
-      if (name.startsWith("X-")) append(head,"VALUE",params.get("VALUE"),to4);
+      if (name.startsWith("X-")) {
+        append(head,"VALUE",params.get("VALUE"),to4);
+        if (to4 && (type.equals("date") || type.equals("date-time"))) value=basicDate(value);
+        else if (to4 && type.equals("time")) {
+          if (value.contains(",")) throw conversion();
+          value=value.replace(":","").replace('z','Z');
+        }
+        else if (type.equals("utc-offset"))
+          value=to4 ? value.replace(":","") : value.substring(0,3)+":"+(value.length()==3?"00":value.substring(3));
+      }
       else if (!type.equals("text") && !type.equals("uri") && !type.equals("phone-number"))
         throw conversion();
     }
@@ -230,6 +236,16 @@ final class VCardConversion {
             "ROLE","CATEGORIES","NOTE","PRODID","TEL").contains(name)))
       value = escapeSemicolons(value);
     return head + ":" + value;
+  }
+
+  // RFC 2425 §5.8.4 uses case-insensitive T/Z and permits extended punctuation.
+  // Preserve the sign of the zone. Fractions have no RFC 6350 equivalent.
+  private static String basicDate(String value) {
+    if (value.contains(",")) throw conversion();
+    value=value.replace('t','T').replace('z','Z');
+    int split=value.indexOf('T');
+    if (split<0) return value.replace("-","");
+    return value.substring(0,split).replace("-","")+value.substring(split).replace(":","");
   }
 
   // RFC 2426 §2.3 requires even unstructured text to escape semicolons. Preserve
@@ -254,8 +270,8 @@ final class VCardConversion {
     for (int i=0;i<2;i++) {
       String part=values[i];
       if (part.startsWith("+") && to4) part=part.substring(1);
-      if (!part.matches("-?[0-9]{1,3}(\\.[0-9]+)?")) throw conversion();
-      if (Math.abs(Double.parseDouble(part))>(i==0?90:180)) throw conversion();
+      // Both source and target admission check the exact decimal bounds.
+      if (!part.matches("-?[0-9]+(\\.[0-9]+)?")) throw conversion();
       values[i]=part;
     }
     return to4?"geo:"+values[0]+"\\,"+values[1]:values[0]+";"+values[1];

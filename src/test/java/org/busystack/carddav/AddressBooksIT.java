@@ -558,11 +558,20 @@ class AddressBooksIT {
     }
     for(String bad:List.of(card.replace("ALTID=1;LANGUAGE=fr","ALTID=2;LANGUAGE=fr"),
         card.replace("Jane;;;","Jane;"),card.replace("FN:Jane","FN:Jane\r\nMEMBER:urn:uuid:"+UUID.randomUUID()),
-        card.replace("FN:Jane","FN:Jane\r\nEMAIL;TYPE:a@example.org"))) {
+        card.replace("FN:Jane","FN:Jane\r\nEMAIL;TYPE:a@example.org"),
+        card.replace("FN:Jane","FN:Jane\r\nGEO:geo:90.00000000000000001\\,0"),
+        card.replace("FN:Jane","FN:Jane\r\nX-N;VALUE=integer:1,2"),
+        card.replace("FN:Jane","FN:Jane\r\nLANG:de-1901-1901"),
+        "group1."+card,card.stripTrailing(),card.replace("\r\n","\n"))) {
       var response=sendAs("PUT",person,bad,aliceAuth);
       assertThat(response.statusCode()).isEqualTo(403);
       assertThat(response.body()).contains("valid-address-data");
     }
+    String classic=card.replace("VERSION:4.0","VERSION:3.0\r\nSOURCE;CONTEXT=LDAP:https://example.com/")
+        .replace("N;ALTID=1;LANGUAGE=en:","N:").replace("N;ALTID=1;LANGUAGE=fr:Doe;Jeanne;;;\r\n","");
+    var mismatch=sendAs("PUT",person,classic,aliceAuth,"Content-Type","text/vcard;version=3.0");
+    assertThat(mismatch.statusCode()).isEqualTo(403);
+    assertThat(mismatch.body()).contains("valid-address-data");
     var preserved=sendAs("GET",person,"",aliceAuth);
     assertThat(preserved.body()).isEqualTo(card);
     assertThat(preserved.headers().firstValue("ETag")).isEqualTo(created.headers().firstValue("ETag"));

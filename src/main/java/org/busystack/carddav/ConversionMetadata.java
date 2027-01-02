@@ -7,6 +7,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.json.JsonMapper;
@@ -14,23 +15,41 @@ import tools.jackson.databind.json.JsonMapper;
 /** RFC 9555 §§3.2–3.3. Check the metadata without constructing or applying a JSContact patch. */
 final class ConversionMetadata {
   private static final JsonMapper JSON = JsonMapper.builder()
-      .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).build();
+      .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
+          DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY).build();
 
-  private ConversionMetadata() {}
+  private final TreeSet<String> paths=new TreeSet<>();
 
-  static void validate(Contact.Field field, Map<String,List<String>> params) {
+  void validate(Contact.Field field, Map<String,List<String>> params) {
     if (field.name().equals("JSPROP")) {
       String pointer = single(params, "JSPTR");
-      // The patch path omits the initial slash, as in RFC 9555 §3.2.1.
+      // Resolve only metadata structure. No JSContact object is built or modified.
       for (int i = 0; i < pointer.length(); i++) {
         if (pointer.charAt(i) != '~') continue;
         if (++i == pointer.length() || "01".indexOf(pointer.charAt(i)) < 0) throw invalid();
       }
+      registerPath(pointer);
       compactJson(field.value());
     } else if (params.containsKey("JSPTR")) throw invalid();
     if (!params.containsKey("JSCOMPS")) return;
     if (!field.name().equals("N") && !field.name().equals("ADR")) throw invalid();
     positions(field, single(params, "JSCOMPS"));
+  }
+
+  // RFC 9555 §3.2.1 and RFC 9553 §1.4.3. The same target, or an ancestor
+  // and descendant, cannot both appear in a patch. Keep ~1 encoded inside
+  // a token. Terminating paths with slash makes "a" distinct from "ab".
+  private void registerPath(String pointer) {
+    String path=pointer.startsWith("/") ? pointer.substring(1) : pointer;
+    if (path.startsWith("name/components/")
+        || path.matches("(?s)addresses/[^/]+/components/.*")
+        || path.matches("(?s)organizations/[^/]+/units/.*")
+        || path.matches("(?s)anniversaries/[^/]+/place/components/.*"))
+      throw invalid();
+    path+="/";
+    String before=paths.floor(path),after=paths.ceiling(path);
+    if (before!=null && path.startsWith(before) || after!=null && after.startsWith(path)) throw invalid();
+    paths.add(path);
   }
 
   private static String single(Map<String,List<String>> params, String key) {
