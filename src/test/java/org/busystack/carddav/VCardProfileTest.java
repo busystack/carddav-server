@@ -143,6 +143,23 @@ class VCardProfileTest {
     }
   }
 
+  @Test void addressLabelsRequireAnUnambiguousAssociationInBothDirections() {
+    var adr="item.ADR;TYPE=home:;;Street;City;;;Country";
+    var label="item.LABEL;TYPE=home:Office\\, West\\nStreet\\; City";
+    var modern=ContactQuery.convert(source("3.0",adr+"\r\n"+label),"4.0");
+    assertThat(new String(modern,UTF_8).replace("\r\n ",""))
+        .contains("item.ADR;TYPE=home;LABEL=\"Office, West\\nStreet; City\":;;Street;City;;;Country");
+    var original=Contact.parse(modern);
+    assertThat(VCardRules.parameters(original.fields().getLast().raw(),true).get("LABEL"))
+        .containsExactly("Office, West\nStreet; City");
+    assertThat(new String(ContactQuery.convert(modern,"3.0"),UTF_8)).contains(label,adr);
+    for (String mismatch:List.of(label,adr+"\r\n"+adr+"\r\n"+label,adr+"\r\n"+label.replace("home","work"),
+        adr+"\r\n"+label.replace("item.","other."),adr+"\r\n"+label+"\r\n"+label)){
+      assertThatThrownBy(()->ContactQuery.convert(source("3.0",mismatch),"4.0"))
+          .isInstanceOfSatisfying(DavException.class,e->assertThat(e.status()).isEqualTo(415));
+    }
+  }
+
   @Test void parameterGrammarExamples() {
     var date=valid("4.0","BDAY;CALSCALE=gregorian:20000229");
     assertThat(date.version()).isEqualTo("4.0");
@@ -171,6 +188,45 @@ class VCardProfileTest {
       var legacy=ContactQuery.convert(source("4.0",modern),"3.0");
       assertThat(new String(legacy,UTF_8)).contains(property+";TYPE="+mime.split("/")[1]+";VALUE=uri:https://example.org/a");
       assertThat(new String(ContactQuery.convert(legacy,"4.0"),UTF_8)).contains(modern);
+    }
+  }
+
+  @Test void absenceEmptyValuesAndOccurrenceScopedBooleanTests() {
+    var checks=Map.of(
+        "<prop-filter name='X-MISSING'><is-not-defined/></prop-filter>",true,
+        "<prop-filter name='NOTE'><is-not-defined/></prop-filter>",false,
+        "<prop-filter name='NOTE'><text-match match-type='equals'/></prop-filter>",true,
+        "<prop-filter name='X-MISSING'><text-match negate-condition='yes'>none</text-match></prop-filter>",false,
+        "<prop-filter name='a.EMAIL'><param-filter name='TYPE'><is-not-defined/></param-filter></prop-filter>",false,
+        "<prop-filter name='a.EMAIL'><param-filter name='X-SERVICE'><is-not-defined/></param-filter></prop-filter>",true,
+        "<prop-filter name='b.EMAIL'><text-match>personal</text-match></prop-filter>",false,
+        "<prop-filter name='email' test='allof'><text-match>personal</text-match><param-filter name='type'>"
+            +"<text-match>work</text-match></param-filter></prop-filter>",false,
+        "<prop-filter name='EMAIL' test='anyof'><text-match>personal</text-match><param-filter name='TYPE'>"
+            +"<text-match>work</text-match></param-filter></prop-filter>",true);
+    for(String version:List.of("3.0","4.0")){
+      var card=valid(version,"a.EMAIL;TYPE=home:personal@example.org\r\nb.EMAIL;TYPE=work:other@example.org\r\nNOTE:");
+      for(var check:checks.entrySet()){
+        var filter=DavXml.parse(("<filter xmlns='"+Contact.NS+"'>"+check.getKey()+"</filter>").getBytes(UTF_8));
+        ContactQuery.validate(filter);
+        assertThat(ContactQuery.matches(filter,card)).as(check.getKey()).isEqualTo(check.getValue());
+      }
+    }
+  }
+
+  @Test void negotiationRespectsSpecificExclusionsAndQuality() {
+    for(String stored:List.of("3.0","4.0")) {
+      String other=stored.equals("3.0")?"4.0":"3.0";
+      assertThat(ContactQuery.negotiate(List.of(),stored)).isEqualTo(stored);
+      assertThat(ContactQuery.negotiate(List.of("text/*","text/vcard;version="+stored+";q=0"),stored)).isEqualTo(other);
+      assertThat(ContactQuery.negotiate(List.of("text/vcard;version="+other+";q=0.990",
+          "text/vcard;version="+stored+";q=0.8"),stored)).isEqualTo(other);
+      for(String invalid:List.of("text/vcard;charset=ISO-8859-1","text/vcard;version=2.1","text/vcard;q=0",
+          "text/vcard;unrecognized=true","application/json"))
+        assertThatThrownBy(()->ContactQuery.negotiate(List.of(invalid),stored))
+            .isInstanceOfSatisfying(DavException.class,e->assertThat(e.status()).isEqualTo(406));
+      assertThatThrownBy(()->ContactQuery.negotiate(List.of("text/vcard;q=0.2001"),stored))
+          .isInstanceOfSatisfying(DavException.class,e->assertThat(e.status()).isEqualTo(400));
     }
   }
 }

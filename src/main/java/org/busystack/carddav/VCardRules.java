@@ -178,6 +178,7 @@ final class VCardRules {
             && (i == start || raw.charAt(start) != '"')) throw invalid();
         var values = result.computeIfAbsent(name, ignored -> new ArrayList<>());
         String decoded = !v4 ? value : value.replace("^^","\0").replace("^'","\"").replace("^n","\n").replace('\0','^');
+        if (v4 && name.equals("LABEL")) decoded=decoded.replace("\\n","\n").replace("\\N","\n");
         if (name.equals("TYPE") || v4 && name.equals("SORT-AS")) values.addAll(Arrays.asList(decoded.split(",",-1)));
         else values.add(decoded);
         if (c == ';') name = null;

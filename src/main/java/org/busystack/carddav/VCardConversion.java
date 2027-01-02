@@ -25,13 +25,22 @@ final class VCardConversion {
       if (source.version().equals(version)) return content;
       VCardRules.admit(source, null);
       boolean v4 = version.equals("4.0");
+      var labels=addressLabels(source,v4);
       List<String> lines = new ArrayList<>();
       lines.add("BEGIN:VCARD");
       lines.add("VERSION:" + version);
       for (var field : source.fields()) {
         if (field.name().equals("VERSION")) {
           if (!field.raw().equalsIgnoreCase("VERSION")) throw conversion();
-        } else lines.add(map(field, v4));
+        } else if (!field.name().equals("LABEL") || !v4) {
+          String line=map(field,v4);
+          if (field.name().equals("ADR") && labels.containsKey(group(field))) {
+            String label=labels.get(group(field));
+            if (v4) line=withLabel(line,label);
+            else lines.add(labelProperty(field,line,label));
+          }
+          lines.add(line);
+        }
       }
       if (!v4 && source.fields().stream().noneMatch(field -> field.name().equals("N")))
         lines.add("N:;;;;");
@@ -45,6 +54,57 @@ final class VCardConversion {
     } catch (IllegalArgumentException | DavException unrepresentable) {
       throw conversion();
     }
+  }
+
+  private static String group(Contact.Field field) {
+    var key=field.raw().split(";",2)[0];
+    return key.substring(0,key.lastIndexOf('.')+1);
+  }
+
+  // RFC 2426 §3.2.2 and RFC 6350 §6.3.1. A standalone formatted label
+  // needs one unambiguous ADR in the same group, with identical language
+  // and delivery types. Refuse to infer an association by property order.
+  private static Map<String,String> addressLabels(Contact source,boolean to4) {
+    var labels=new HashMap<String,String>();
+    var addresses=new HashMap<String,Contact.Field>();
+    var ambiguous=new HashSet<String>();
+    for (var field:source.fields()) if (field.name().equals("ADR")) {
+      var key=group(field);
+      if (addresses.put(key,field)!=null) ambiguous.add(key);
+      if (!to4) {
+        var value=VCardRules.parameters(field.raw(),true).get("LABEL");
+        if (value!=null) labels.put(key,value.getFirst());
+      }
+    }
+    if (to4) for (var field:source.fields()) if (field.name().equals("LABEL")) {
+      var key=group(field);
+      var address=addresses.get(key);
+      if (address==null || labels.containsKey(key)) throw conversion();
+      var from=VCardRules.parameters(field.raw(),false);
+      var to=VCardRules.parameters(address.raw(),false);
+      if (!Set.of("TYPE","LANGUAGE","VALUE").containsAll(from.keySet())) throw conversion();
+      for (String param:List.of("TYPE","LANGUAGE"))
+        if (!Objects.equals(from.get(param),to.get(param))) throw conversion();
+      labels.put(key,VCardValues.search(field,false).getFirst());
+    }
+    if (!Collections.disjoint(ambiguous,labels.keySet())) throw conversion();
+    return labels;
+  }
+
+  private static String withLabel(String line,String label) {
+    if (label.contains("\\n") || label.contains("\\N")) throw conversion();
+    String quoted=label.replace("^","^^").replace("\"","^'").replace("\n","\\n");
+    int colon=Contact.delimiter(line,':');
+    return line.substring(0,colon)+";LABEL=\""+quoted+"\""+line.substring(colon);
+  }
+
+  private static String labelProperty(Contact.Field field,String line,String label) {
+    var head=new StringBuilder(group(field)).append("LABEL");
+    var target=VCardRules.parameters(line.substring(0,Contact.delimiter(line,':')),false);
+    for (String param:List.of("LANGUAGE","TYPE"))
+      if (target.containsKey(param)) append(head,param,target.get(param),false);
+    return head+":"+label.replace("\\","\\\\").replace("\n","\\n")
+        .replace(";","\\;").replace(",","\\,");
   }
 
   private static String map(Contact.Field field, boolean to4) {
@@ -91,6 +151,9 @@ final class VCardConversion {
           if (to4 || !MEDIA.contains(name) || !values.getFirst().toLowerCase(Locale.ROOT).startsWith(prefix)
               || !values.getFirst().substring(prefix.length()).matches("[a-zA-Z0-9-]+")) throw conversion();
           types.add(values.getFirst().substring(prefix.length()));
+        }
+        case "LABEL" -> {
+          if (to4 || !name.equals("ADR")) throw conversion(); // Rendered as a separate property.
         }
         case "LANGUAGE" -> append(head,key,values,to4);
         default -> {
