@@ -30,6 +30,8 @@ final class VCardParameters {
       String value = values.getFirst();
       if (key.equals("GROUP") || key.equals("VALUE") && value.equalsIgnoreCase("unknown")) throw invalid();
       if (!v4) {
+        // RFC 4770 §3 extends the list of TYPE tokens, not the set of parameters.
+        if (name.equals("IMPP") && !key.equals("TYPE")) throw invalid();
         if (registered && switch (key) {
           case "TYPE" -> !V3_TYPED.contains(name);
           case "LANGUAGE" -> !V3_TEXT.contains(name);

@@ -133,11 +133,26 @@ class VCardProfileTest {
     assertThat(pref).contains("EMAIL;TYPE=internet,PREF:a@b");
   }
 
+  @Test void legacyInstantMessagingUsesTypeTokensAndMapsPreferenceInBothDirections() {
+    String wire="id.IMPP;TYPE=personal,x-custom,PREF:im:alice@example.org";
+    var classic=source("3.0",wire);
+    VCardRules.admit(Contact.parse(classic),null);
+    var modern=ContactQuery.convert(classic,"4.0");
+    assertThat(new String(modern,UTF_8)).contains("\r\nid.IMPP;PREF=1;TYPE=personal,x-custom:im:alice@example.org\r\n");
+    assertThat(new String(ContactQuery.convert(modern,"3.0"),UTF_8)).contains("\r\n"+wire+"\r\n");
+    for (String parameter:List.of("VALUE=uri","X-extra=a","PREF=1","LANGUAGE=en","TYPE=a b"))
+      bad(source("3.0","id.IMPP;"+parameter+":im:alice@example.org"));
+    for (String parameter:List.of("PREF=2","X-extra=a","SERVICE-TYPE=im"))
+      assertThatThrownBy(()->ContactQuery.convert(source("4.0","IMPP;"+parameter+":im:alice@example.org"),"3.0"))
+          .isInstanceOfSatisfying(DavException.class,e->assertThat(e.status()).isEqualTo(415));
+  }
+
   @Test void geographicBoundsAndParameterOrderAreExact() {
-    for (String ok:List.of("90,180","-90.00,-180.0","0008.2,00003.1,10;CRS=WGS84;U=2.5",
-        "1,2;u=0;foo=test%20data;foo","-145,270;crs=x-test"))
+    for (String ok:List.of("90,180","-90.00,-180.0","08.2,003.1,10;CRS=WGS84;U=2.5",
+        "1,2;u=0;foo=test%20data;foo","-145,270;crs=x-test","0008.2,00003.1,10;crs=x-test"))
       valid("4.0","GEO:gEO:"+ok);
     for (String bad:List.of("91,0","0,-180.000000000000000001","1,180.1,0;crs=wgs84",
+        "0008.2,00003.1,10;CRS=WGS84;U=2.5","-090,1","00,0001","01,-0000;crs=wgs84",
         "90.0000000000000000001,0","1","1,2,3,4","1,2,",",2","1,+2","1,2;u=-3","1,2;u=",
         "1,2;u=1;U=2","1,2;foo;crs=WGS84","1,2;u=1;crs=wgs84","1,2;crs=",
         "1,2;crs=wgs84;CRS=wrong","1,2;foo=bad/value","1,2;bad=")) {
@@ -147,6 +162,16 @@ class VCardProfileTest {
     for (String bad:List.of("-90.0000000000000000001;1","90;180.000000000000000001","+91;0","0;-181"))
       bad(source("3.0","GEO:"+bad));
     valid("3.0","GEO:+090;-000180.000");
+    for (var pair:Map.of("+090;-000180.000","90\\,-180.000","-000.10;00000","-0.10\\,0",
+        "08.2;-003.1","08.2\\,-003.1").entrySet()) {
+      var modern=ContactQuery.convert(source("3.0","GEO:"+pair.getKey()),"4.0");
+      assertThat(new String(modern,UTF_8)).contains("\r\nGEO:geo:"+pair.getValue()+"\r\n");
+      var back=ContactQuery.convert(source("4.0","GEO:geo:"+pair.getValue()+";CRS=wGs84"),"3.0");
+      assertThat(new String(back,UTF_8)).contains("\r\nGEO:"+pair.getValue().replace("\\,",";")+"\r\n");
+    }
+    for (String params:List.of(";crs=x-test",";crs=wgs84;u=0",";u=2",";label=one"))
+      assertThatThrownBy(()->ContactQuery.convert(source("4.0","GEO:geo:1\\,2"+params),"3.0"))
+          .isInstanceOfSatisfying(DavException.class,e->assertThat(e.status()).isEqualTo(415));
     valid("4.0","CLIENTPIDMAP:1;urn:example:a\\,b");
     bad(source("4.0","CLIENTPIDMAP:1;urn:example:雪"));
   }

@@ -150,9 +150,10 @@ the v4 signed 64-bit limits. A conversion must reject that overflow.
 SOURCE protocol contexts must agree with the URI scheme. HTTP and LDAP
 also cover HTTPS and LDAPS respectively. Private extension contexts pass
 through without interpreting the protocol. Geo URIs follow RFC 5870 §§3.3–3.4.
-Validation compares WGS84 angles as decimals without rounding. Unknown
-coordinate reference systems remain opaque and cannot be converted to
-a v3 coordinate pair.
+Validation compares WGS84 angles as decimals without rounding. The latitude
+and longitude integer parts allow two and three digits respectively, including
+leading zeroes. Unknown coordinate reference systems remain opaque and cannot
+be converted to a v3 coordinate pair.
 
 | Source field or parameter | v3 to v4 | v4 to v3 |
 | --- | --- | --- |
@@ -164,16 +165,17 @@ a v3 coordinate pair.
 | TEL | Keep telephone text. | Keep text or simple tel URI number. Reject unsupported URI schemes and parameters. |
 | PHOTO, SOUND, LOGO | Map typed URI media. An inline image or sound can become a data URI when its media signature agrees. | Mark URI media with VALUE=uri and retain compatible subtypes. |
 | LABEL | Combine one matching formatted label and address within a group when delivery types and languages agree. Reject ambiguous or unpaired labels. | Restore a separate formatted address label when its association is unambiguous. |
-| GEO | Map the latitude and longitude to a geo URI. | Map plain coordinate pairs. Reject unrepresentable altitude, uncertainty and other URI information. |
+| GEO | Map latitude and longitude to a geo URI, removing excess leading zeroes while keeping all fractional digits. | Map coordinate pairs with implicit or explicit WGS84. Reject altitude, uncertainty and other URI information. |
 | TZ | Convert signed HH:MM offsets to the v4 basic form. Preserve textual zones. | Restore the colon and explicit text type. Reject a zone URI. |
 | KEY | The v3 default is binary. Inline binary requires ENCODING=b. Only explicit text maps to VALUE=text. | The v4 default is URI. Only explicit text maps to VALUE=text in v3. |
 | CHARSET, ENCODING | Accept UTF-8 in the HTTP Content-Type. Reject inline CHARSET and conflicts between ENCODING=b and VALUE. | Neither parameter is allowed on a v4 property. |
 | CLASS, NAME, PROFILE, SORT-STRING, MAILER, AGENT, CAPURI | Reject conversion. No lossless target mapping is implemented. | Outside the common mapping. |
 | KIND, MEMBER, RELATED, CLIENTPIDMAP, JSPROP, all other non-X properties outside the allowlist | Reject conversion. | Reject conversion. |
-| TYPE, PREF, LANGUAGE | Preserve supported tokens and language. Map TYPE=pref to PREF=1. Reject obsolete ADR type values. | Preserve supported tokens and language. Only rank 1 (1 or 01) on ADR, TEL or EMAIL maps to TYPE=PREF. |
+| TYPE, PREF, LANGUAGE | Preserve supported tokens and language. Map TYPE=pref to PREF=1. Reject obsolete ADR type values. | Preserve supported tokens and language. Only rank 1 (1 or 01) on ADR, TEL, EMAIL or IMPP maps to TYPE=PREF. |
 | PID, ALTID, JSCOMPS, SORT-AS and other unhandled non-X parameters | Reject conversion. | Reject conversion. |
 | X- properties and parameters | Preserve occurrences and parameter lists when escaping is compatible. | Preserve literal carets, reject embedded quotes or line breaks that v3 cannot encode. |
 
+RFC 4770 §3 permits only TYPE parameters on v3 IMPP, including extension tokens.
 For v3 EMAIL the optional PREF flag follows the email type. A v4 EMAIL with
 multiple distinct types cannot preserve them all in that representation.
 Every output is re-admitted in the target grammar before computing its validator.

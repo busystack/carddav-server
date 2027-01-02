@@ -141,7 +141,7 @@ final class VCardConversion {
         }
         case "PREF" -> {
           if (to4 || !Set.of("1","01").contains(values.getFirst())
-              || !Set.of("ADR","TEL","EMAIL").contains(name)) throw conversion();
+              || !Set.of("ADR","TEL","EMAIL","IMPP").contains(name)) throw conversion();
           // Add PREF last, as required by the v3 EMAIL grammar.
         }
         case "ENCODING" -> {
@@ -265,6 +265,9 @@ final class VCardConversion {
   // altitude, uncertainty parameter, CRS, etc. cannot be discarded.
   private static String coordinates(String input,boolean to4) {
     if (!to4 && !input.regionMatches(true,0,"geo:",0,4)) throw conversion();
+    // RFC 5870 §3.4.4 equates explicit WGS-84 to the default coordinate
+    // system. Extra parameters and non-default systems have no v3 mapping.
+    if (!to4) input=input.replaceFirst("(?i);crs=wgs84$","");
     String[] values=(to4?input:input.substring(4).replace("\\,",",")).split(to4?";":",",-1);
     if (values.length!=2) throw conversion();
     for (int i=0;i<2;i++) {
@@ -272,6 +275,17 @@ final class VCardConversion {
       if (part.startsWith("+") && to4) part=part.substring(1);
       // Both source and target admission check the exact decimal bounds.
       if (!part.matches("-?[0-9]+(\\.[0-9]+)?")) throw conversion();
+      if (to4) {
+        // The v3 float grammar permits padding beyond geo's two or three
+        // integer digits. Preserve every significant digit and the sign.
+        int start=part.startsWith("-")?1:0;
+        int point=part.indexOf('.');
+        if ((point<0?part.length():point)-start>i+2) {
+          int first=start;
+          while (first+1<part.length() && part.charAt(first)=='0' && part.charAt(first+1)!='.') first++;
+          part=part.substring(0,start)+part.substring(first);
+        }
+      }
       values[i]=part;
     }
     return to4?"geo:"+values[0]+"\\,"+values[1]:values[0]+";"+values[1];

@@ -209,7 +209,11 @@ final class VCardValues {
       // URI.create already checked every percent escape.
       if (pair.length==2 && !pair[1].matches("[a-zA-Z0-9_.!~*'()\\[\\]:&+$%-]+")) return false;
     }
-    return !wgs84 || angle(point[0],90) && angle(point[1],180);
+    // RFC 5870 §3.3 narrows the generic coordinate grammar for WGS-84.
+    // Leading zeroes count towards the latitude and longitude widths.
+    return !wgs84 || point[0].matches("-?[0-9]{1,2}(?:\\.[0-9]+)?")
+        && point[1].matches("-?[0-9]{1,3}(?:\\.[0-9]+)?")
+        && angle(point[0],90) && angle(point[1],180);
   }
 
   private static void language(String value) {
