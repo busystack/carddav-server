@@ -18,6 +18,53 @@ the CardDAV 308 destination at the origin.
 All three check absolute current-user-principal hrefs and run the browser,
 device credential, local PKCE and real-provider scenarios independently.
 
+[Machine-readable regression map](requirements.tsv) links stable requirement IDs to
+test methods. TEST_DEFINED identifies an executable assertion. A particular source
+revision must supply its own Surefire and Failsafe results and common artifact pin.
+
+## Address data and query decisions
+
+`Contact` keeps unfolded field syntax separate from submitted octets. ez-vcard
+0.12.3 checks the enclosing card and core model. Because ez-vcard can use a raw
+property after issuing a warning, `VCardValues` validates wire types independently
+on admission. Its `types` table gives the default followed by permitted alternatives.
+The Java model is never serialized over authoritative data. Each projected
+cross-version request converts the whole object first. A 415 member failure has
+its own href and error. It does not discard results for other contacts.
+
+| Source field or parameter | v3 to v4 | v4 to v3 |
+| --- | --- | --- |
+| VERSION, FN, N, ADR | Place VERSION first. Keep formatted text, group, order and components. Pad omitted trailing name and address components. | Preserve ordinary components. Add an empty structured name only if absent. Reject extended components. |
+| UID | Carry the identifier using VALUE=text. | Convert URI delimiters to text escapes. Check identity after parsing. |
+| NICKNAME, EMAIL, TITLE, ROLE, ORG, CATEGORIES, NOTE, PRODID | Preserve each occurrence and its escaped value. | Same, subject to the parameter rules. |
+| URL, SOURCE, IMPP, FBURL, CALADRURI, CALURI | Retain URI with v4 comma escaping. | Undo URI comma escaping. |
+| BDAY, REV | Convert complete ISO dates and times to basic syntax. Reject fractional seconds or a date-only revision. | Accept complete dates and times. Mark a birthday with time as date-time. Reject partial or textual birthdays. |
+| TEL | Keep telephone text. | Keep text or simple tel URI number. Reject unsupported URI schemes and parameters. |
+| PHOTO, SOUND, LOGO, KEY | Map URI media and text keys. Reject unsupported binary encodings and media types. | Mark URI media with VALUE=uri. Reject non-text keys. |
+| CLASS, NAME, PROFILE, LABEL, SORT-STRING, MAILER, AGENT | Reject conversion. No lossless target mapping is implemented. | Outside the common mapping. |
+| KIND, MEMBER, RELATED, CLIENTPIDMAP, JSPROP, all other non-X properties outside the allowlist | Reject conversion. | Reject conversion. |
+| TYPE, PREF, LANGUAGE | Preserve supported tokens and language. Map TYPE=pref to PREF=1. Reject obsolete ADR type values. | Preserve supported tokens and language. Only PREF=1 on ADR, TEL or EMAIL maps to TYPE=PREF. |
+| PID, ALTID, JSCOMPS, SORT-AS and other unhandled non-X parameters | Reject conversion. | Reject conversion. |
+| X- properties and parameters | Preserve occurrences and parameter lists when escaping is compatible. | Same. Reject nonportable parameter escapes. |
+
+Every output is re-admitted in the target grammar before computing its validator.
+[Verified RFC 6350 corrections](https://www.rfc-editor.org/errata/rfc6350)
+include 3086 (alternative ANNIVERSARY text), 3484 (no offset on truncated
+times), 3845 and 3846 (comma escaping in URIs). Both published and corrected
+URI examples remain readable. See also RFC 6352 §5.1.1, RFC 2425 §5.8.4,
+RFC 2426 §§3–4, RFC 6350 §§3–6 and Appendix A, and RFC 9554 §§2–3.
+
+The contact_values rows retain their source values. Query performs a full scan
+under the book lock and uses each decoded component or list item for comparison.
+A negated text match applies after checking the complete list for that occurrence.
+The tests distinguish escaped delimiters from actual delimiters and preserve a
+data URI as one value. Query correctness does not rely on SQL collation.
+
+A book transfer checks legacy contacts before replacing any destination.
+A 207 response identifies invalid source members. This service chooses atomic
+failure because copying an incomplete book over an existing one would lose
+contacts. Depth 0 COPY has no descendant work.
+
 ## Shared requirements
 
 | Reference and decision | Implementation and observable result | Executable evidence |
@@ -43,7 +90,7 @@ device credential, local PKCE and real-provider scenarios independently.
 | RFC 6352 §§7,8.1,8.6,10.6 | Explicit PROPFIND advertises query, multiget and expansion on both resources. allprop omits special capabilities. Truncation includes a 507 response. | reportDiscoveryPreconditionsAndLimitedQueriesOnBooksAndMembers |
 | RFC 6352 §§8.3,8.6–8.7,10.5, [RFC 4790 §4.2](https://www.rfc-editor.org/rfc/rfc4790#section-4.2), [RFC 5051 §2](https://www.rfc-editor.org/rfc/rfc5051#section-2) | Contact.collate applies titlecase then compatibility decomposition per code point by default. ASCII folding changes only a–z. ContactQuery checks each property occurrence including group selectors, parameter lists, boolean tests, negation and the four match operations. Unsupported collations give 403 even without candidates. Query requires Depth, multiget requires 0. | groupedFiltersProjectionAndExtendedVcardFieldsKeepTheWholeObjectValidator, reportDiscoveryPreconditionsAndLimitedQueriesOnBooksAndMembers |
 | [RFC 6868 §3](https://www.rfc-editor.org/rfc/rfc6868#section-3), [RFC 9554](https://www.rfc-editor.org/rfc/rfc9554), [RFC 9555](https://www.rfc-editor.org/rfc/rfc9555), [RFC 9982](https://www.rfc-editor.org/rfc/rfc9982) | Parameter matching decodes caret sequences. The original data and same-version projections preserve additional N and ADR components, PRONOUNS and JSCOMPS. The optional JSContact UID rule does not remove the CardDAV UID requirement. | groupedFiltersProjectionAndExtendedVcardFieldsKeepTheWholeObjectValidator |
-| [RFC 6352 §§5.1.1,8.7.2](https://datatracker.ietf.org/doc/html/rfc6352#section-5.1.1) | VCardRules refuses downgrades that would drop group membership or extended name and address components. A conversion failure produces 415 with supported-address-data-conversion on GET or the individual DAV response. Other requested cards remain usable. | failedConversionsStayLocalToOneResponseAndKeepTheSourceIntact |
+| [RFC 6352 §§5.1.1,8.7.2](https://datatracker.ietf.org/doc/html/rfc6352#section-5.1.1) | VCardConversion refuses downgrades that would drop group membership or extended name and address components. A conversion failure produces 415 with supported-address-data-conversion on GET or the individual DAV response. Other requested cards remain usable. | failedConversionsStayLocalToOneResponseAndKeepTheSourceIntact |
 | [RFC 6350 §§5.3, 5.5, 5.9 and 6.7.7](https://www.rfc-editor.org/rfc/rfc6350#section-5.5) | VCardRules checks the preference range, positive PID components, source mappings including forward references, absolute mapping URIs and SORT-AS component counts. It compares source numbers independently of leading zeroes. | sourceIdentifiersAndPreferencesAreValidatedAcrossTheEntireCard |
 | [RFC 9555 §§3.2–3.3](https://datatracker.ietf.org/doc/html/rfc9555#section-3.2), [RFC 9982 §6](https://www.rfc-editor.org/rfc/rfc9982) | ConversionMetadata checks quoted JSPTR, pointer escapes, compact JSON, JSCOMPS positions, separators and component counts after excluding the compatibility copies. A downgrade that would lose these fields fails with 415. This service preserves the metadata without applying a JSContact patch. | conversionMetadataSurvivesFoldingProjectionAndRejectedReplacement |
 | [RFC 6350 §§5.4,6.6.5,10.1](https://datatracker.ietf.org/doc/html/rfc6350#section-5.4) | VCardRules checks UTF-8 and media version, counts alternate structured names by ALTID and requires group kind for MEMBER. Rejected replacements leave bytes, ETag and sync token unchanged. | mediaParametersAndCardinalityAreCheckedBeforeUpdatingTheVersion |

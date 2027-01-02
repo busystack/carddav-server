@@ -22,10 +22,10 @@ final class AddressAccess {
         new Privilege("read-current-user-privilege-set","Read your permissions",true),
         new Privilege("read-acl","Read the visible ACL entries",true));
     var props=new Privilege("write-properties","Update writable properties",true);
-    if(card)return new Privilege("all","All contact privileges",true,read,
+    if(card)return new Privilege("all","All contact privileges",false,read,
         new Privilege("write","Edit the contact",false,props,
             new Privilege("write-content","Replace the contact",true)));
-    return new Privilege("all","All address book privileges",true,read,
+    return new Privilege("all","All address book privileges",false,read,
         new Privilege("write","Edit contacts and book properties",false,props,
             new Privilege("bind","Add contacts",true),new Privilege("unbind","Remove contacts",true)),
         new Privilege("write-acl","Manage sharing",true));
@@ -42,17 +42,11 @@ final class AddressAccess {
     void requireRead(){if(!read)throw new DavException(404,null);}
     void requireWrite(String href){requireRead();if(!write)throw DavAcl.denied(href,"write");}
     void properties(Element props,QName key,boolean card,String book,PrincipalDirectory directory) {
-      var privileges=new LinkedHashSet<>(List.of(d("read"),d("read-acl"),d("read-current-user-privilege-set")));
-      if(write) {
-        privileges.add(d("write"));
-        privileges.add(d("write-properties"));
-        if(card)privileges.add(d("write-content"));
-        else privileges.addAll(List.of(d("bind"),d("unbind")));
-      }
-      if(administrator){
-        privileges.add(d("all"));
-        if(!card)privileges.add(d("write-acl"));
-      }
+      // RFC 3744 §§5.3–5.5: contained abstract leaves describe enforcement
+      // but cannot appear in effective privilege lists or ACE grants.
+      var privileges=new LinkedHashSet<>(List.of(d("read")));
+      if(write)privileges.add(d("write"));
+      if(administrator)privileges.add(d("all"));
       var entries=new ArrayList<DavAcl.Ace>();
       entries.add(new DavAcl.Ace(directory.href(owner),Set.of(d("all")),true,null));
       for(var grant:grants)entries.add(new DavAcl.Ace(directory.href(grant.id),

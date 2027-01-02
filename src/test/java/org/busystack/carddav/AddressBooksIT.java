@@ -257,7 +257,7 @@ class AddressBooksIT {
     String mk="<mkcol xmlns='DAV:'><set><prop><resourcetype><collection/>"
         +"<addressbook xmlns='urn:ietf:params:xml:ns:carddav'/></resourcetype></prop></set></mkcol>";
     assertThat(sendAs("MKCOL",book,mk,aliceAuth,"Content-Type","application/xml").statusCode()).isEqualTo(201);
-    String card="BEGIN:VCARD\r\nVERSION:4.0\r\nUID:one\r\nFN:Alice\r\nEND:VCARD\r\n";
+    String card="BEGIN:VCARD\r\nVERSION:4.0\r\nUID;VALUE=text:one\r\nFN:Alice\r\nEND:VCARD\r\n";
     String file=book+"a.vcf";
     assertThat(sendAs("PUT",file,card,aliceAuth).statusCode()).isEqualTo(201);
     assertThat(sendAs("PUT",book+"b.vcf",card.replace("one","two"),aliceAuth).statusCode()).isEqualTo(201);
@@ -650,6 +650,166 @@ class AddressBooksIT {
       var response=sendAs("OPTIONS",path,"",aliceAuth);
       assertThat(response.headers().firstValue("DAV").orElseThrow()).contains("addressbook","extended-mkcol");
       assertThat(response.headers().firstValue("Allow").orElseThrow()).contains("REPORT").doesNotContain("LOCK");
+    }
+  }
+
+  @Test
+  void mkcolConditionsUseLockedStateIncludingOtherBooks() throws Exception {
+    String create="<mkcol xmlns='DAV:'><set><prop><resourcetype><collection/>"
+        +"<addressbook xmlns='urn:ietf:params:xml:ns:carddav'/></resourcetype></prop></set></mkcol>";
+    String book=home+"create/", tag="<https://calendar.example/team/dav"+book+"> ";
+    String absent="(<urn:example:none>)";
+    for (var condition:List.of(absent,tag+absent,"([\"unused\"])")) {
+      var reply=sendAs("MKCOL",book,create,aliceAuth,"Content-Type","application/xml","If",condition);
+      assertThat(reply.statusCode()).isEqualTo(412);
+    }
+    assertThat(sendAs("MKCOL",book,create,aliceAuth,"Content-Type","application/xml","If","()")
+        .statusCode()).isEqualTo(400);
+    assertThat(sendAs("MKCOL",book,create,aliceAuth,"Content-Type","application/xml","If-Match","*")
+        .statusCode()).isEqualTo(412);
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM public.address_books WHERE owner_id=?",
+        Integer.class,alice)).isZero();
+    String negate="(Not <urn:example:none>)";
+    assertThat(sendAs("MKCOL",book,create,aliceAuth,"Content-Type","application/xml","If",tag+negate)
+        .statusCode()).isEqualTo(201);
+    assertThat(sendAs("MKCOL",book,create,aliceAuth,"Content-Type","application/xml","If",negate)
+        .statusCode()).isEqualTo(405);
+    var put=sendAs("PUT",book+"a.vcf",contact("probe"),aliceAuth);
+    String other="<https://calendar.example/team/dav"+book+"a.vcf> ([";
+    String valid=other+put.headers().firstValue("ETag").orElseThrow()+"])";
+    assertThat(sendAs("MKCOL",home+"other/",create,aliceAuth,"Content-Type","application/xml",
+        "If",other+"\"stale\"])").statusCode()).isEqualTo(412);
+    assertThat(sendAs("MKCOL",home+"other/",create,aliceAuth,"Content-Type","application/xml",
+        "If",valid).statusCode()).isEqualTo(201);
+    assertThat(sendAs("DELETE",book,"",aliceAuth,"Depth","0").statusCode()).isEqualTo(400);
+    assertThat(sendAs("GET",book+"a.vcf","",aliceAuth).body()).isEqualTo(contact("probe"));
+  }
+
+  @Test
+  void projectedAndNegotiatedConversionsFailPerResourceAndDoNotRewriteState() throws Exception {
+    String book=home+"data/";
+    createBook(book);
+    for(String version:List.of("3.0","4.0")){
+      String member=book+version+".vcf", target=version.equals("3.0")?"4.0":"3.0";
+      String extra=version.equals("3.0")?"CLASS:PRIVATE":
+          "EMAIL;PID=1.1:test@example.com\r\nCLIENTPIDMAP:1;urn:uuid:source";
+      String value=new String(VCardTest.source(version,extra),StandardCharsets.UTF_8)
+          .replace("urn:uuid:probe","urn:uuid:"+version);
+      String tag=sendAs("PUT",member,value,aliceAuth).headers().firstValue("ETag").orElseThrow();
+      var before=page(book,"");
+      String accept="text/vcard;version="+target+";q=1, text/vcard;version="+version+";q=0";
+      var get=sendAs("GET",member,"",aliceAuth,"Accept",accept);
+      assertThat(get.statusCode()).isEqualTo(415);
+      assertThat(get.body()).contains("supported-address-data-conversion").doesNotContain("PRIVATE","source");
+      assertThat(get.headers().allValues("Vary")).contains("Accept");
+      var head=sendAs("HEAD",member,"",aliceAuth,"Accept",accept);
+      assertThat(head.statusCode()).isEqualTo(415);
+      assertThat(head.body()).isEmpty();
+      for (String projection:List.of("","<c:prop name='FN'/>")){
+        String request="<c:addressbook-multiget xmlns='DAV:' xmlns:c='"+Contact.NS+"'>"
+            +"<prop><c:address-data version='"+target+"'>"+projection+"</c:address-data></prop>"
+            +"<href>/team/dav"+member+"</href></c:addressbook-multiget>";
+        var response=sendAs("REPORT",book,request,aliceAuth,"Depth","0");
+        assertThat(response.statusCode()).isEqualTo(207);
+        assertThat(response.body()).contains(member,"415 Unsupported Media Type",
+            "supported-address-data-conversion").doesNotContain("Family","PRIVATE","source");
+      }
+      for (String bad:List.of("BDAY:not-a-date","REV:not-a-timestamp")){
+        var rejected=sendAs("PUT",member,value.replace(extra,bad),aliceAuth,"If-Match",tag);
+        assertThat(rejected.statusCode()).isEqualTo(403);
+        assertThat(rejected.body()).contains("valid-address-data");
+      }
+      var original=sendAs("GET",member,"",aliceAuth);
+      assertThat(original.body()).isEqualTo(value);
+      assertThat(original.headers().firstValue("ETag")).hasValue(tag);
+      assertThat(page(book,"")).isEqualTo(before);
+      assertThat(jdbc.queryForObject("""
+          SELECT value FROM public.contact_values v JOIN public.address_objects o ON v.card_id=o.id
+          JOIN public.address_books b ON b.id=o.book_id WHERE b.owner_id=? AND o.name=? AND property=?
+          """,String.class,alice,version+".vcf",version.equals("3.0")?"CLASS":"CLIENTPIDMAP"))
+          .isEqualTo(version.equals("3.0")?"PRIVATE":"1;urn:uuid:source");
+    }
+  }
+
+  @Test
+  void optionalExtensionsDoNotAffectTypedQueriesOrProjections() throws Exception {
+    var book=home+"filter/";
+    createBook(book);
+    var value=contact("typed").replace("FN:Test","FN:Family\\, Given\r\nNOTE:one\\ntwo\r\n"
+        +"item.EMAIL;TYPE=\"home,voice\":a@b");
+    assertThat(sendAs("PUT",book+"typed.vcf",value,aliceAuth).statusCode()).isEqualTo(201);
+    String hint="<x:hint><prop-filter name='MISSING'/></x:hint>";
+    String query="<addressbook-query xmlns='"+Contact.NS+"' xmlns:D='DAV:' xmlns:x='urn:test'>"
+        +hint+"<D:prop><address-data version='4.0'>"+hint+"<prop name='FN'>"+hint+"</prop>"
+        +"</address-data></D:prop><filter test='allof'>"+hint+"<prop-filter name='FN'>"+hint
+        +"<text-match match-type='equals'>Family, Given</text-match></prop-filter>"
+        +"<prop-filter name='NOTE'><text-match match-type='equals'>one&#10;two</text-match></prop-filter>"
+        +"<prop-filter name='EMAIL'><param-filter name='type'>"+hint
+        +"<text-match match-type='equals'>voice</text-match></param-filter></prop-filter>"
+        +"</filter></addressbook-query>";
+    var result=sendAs("REPORT",book,query,aliceAuth,"Depth","1");
+    assertThat(result.statusCode()).isEqualTo(207);
+    assertThat(result.body()).contains("typed.vcf","FN:Family\\, Given").doesNotContain("NOTE:", "a@b");
+    assertThat(sendAs("REPORT",book,query.replace("</param-filter>","<is-not-defined/></param-filter>"),
+        aliceAuth,"Depth","1").body()).contains("supported-filter");
+    assertThat(sendAs("REPORT",book,query.replace("</address-data>","<allprop/></address-data>"),
+        aliceAuth,"Depth","1").statusCode()).isEqualTo(400);
+  }
+
+  @Test
+  void effectiveAndGrantedPrivilegesExcludeAbstractLeaves() throws Exception {
+    String book=home+"rights/",member=book+"entry.vcf";
+    createBook(book);
+    assertThat(sendAs("PUT",member,contact("owner"),aliceAuth).statusCode()).isEqualTo(201);
+    for (String path:List.of(book,member)) {
+      var options=sendAs("OPTIONS",path,"",aliceAuth);
+      assertThat(options.headers().firstValue("DAV").orElseThrow()).contains("access-control");
+      String request="<propfind xmlns='DAV:'><prop><owner/><group/><acl/><acl-restrictions/>"
+          +"<supported-privilege-set/><current-user-privilege-set/><inherited-acl-set/>"
+          +"<principal-collection-set/></prop></propfind>";
+      var response=sendAs("PROPFIND",path,request,aliceAuth,"Depth","0");
+      assertThat(response.statusCode()).isEqualTo(207);
+      assertThat(response.body()).contains("group","inherited-acl-set","grant-only","no-invert",
+          "principal-collection-set","protected").doesNotContain("404 Not Found");
+      var root=org.busystack.dav.protocol.DavXml.parse(response.body().getBytes(StandardCharsets.UTF_8));
+      var abstractNames=new java.util.HashSet<String>();
+      var privileges=root.getElementsByTagNameNS("DAV:","abstract");
+      for(int i=0;i<privileges.getLength();i++){
+        var supported=(Element)privileges.item(i).getParentNode();
+        var key=org.busystack.dav.protocol.DavXml.required(supported,"DAV:","privilege");
+        abstractNames.add(key.getFirstChild().getLocalName());
+      }
+      assertThat(abstractNames).contains("write-properties","read-acl").doesNotContain("all");
+      for (String selector:List.of("current-user-privilege-set","grant")) {
+        var set=(Element)root.getElementsByTagNameNS("DAV:",selector).item(0);
+        var names=org.busystack.dav.protocol.DavXml.children(set,"DAV:","privilege").stream()
+            .map(p->p.getFirstChild().getLocalName()).toList();
+        assertThat(names).contains("all").doesNotContainAnyElementsOf(abstractNames);
+      }
+    }
+  }
+
+  @Test
+  void recursiveTransfersReportInvalidLegacyMembersBeforeOverwriting() throws Exception {
+    var source=home+"legacy/";
+    var target=home+"target/";
+    createBook(source);
+    createBook(target);
+    var bytes=contact("legacy");
+    var malformed=bytes.replace("FN:Test","FN:Test\r\nBDAY:invalid");
+    assertThat(sendAs("PUT",target+"keep",contact("keep"),aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("PUT",source+"bad",bytes,aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(jdbc.update("""
+        UPDATE public.address_objects o SET content=? FROM public.address_books b
+        WHERE b.id=o.book_id AND b.owner_id=? AND b.name='legacy' AND o.name='bad'
+        """,malformed.getBytes(StandardCharsets.UTF_8),alice)).isOne();
+    for (String method:List.of("MOVE","COPY")) {
+      var response=sendAs(method,source,"",aliceAuth,"Destination","https://calendar.example/team/dav"+target);
+      assertThat(response.statusCode()).isEqualTo(207);
+      assertThat(response.body()).contains(source+"bad","403 Forbidden","valid-address-data")
+          .doesNotContain("424 Failed Dependency","201 Created","204 No Content");
+      assertThat(sendAs("GET",source+"bad","",aliceAuth).body()).isEqualTo(malformed);
+      assertThat(sendAs("GET",target+"keep","",aliceAuth).body()).isEqualTo(contact("keep"));
     }
   }
 }

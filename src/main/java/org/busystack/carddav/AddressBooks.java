@@ -15,6 +15,9 @@ import java.time.Instant;
 import java.util.*;
 import javax.xml.namespace.QName;
 import org.busystack.dav.config.DeploymentProperties;
+import org.busystack.dav.account.AccountService;
+import org.busystack.dav.security.CurrentClient;
+import org.springframework.security.oauth2.server.resource.introspection.OpaqueTokenIntrospector;
 import org.busystack.dav.http.*;
 import org.busystack.dav.identity.PrincipalDirectory;
 import org.busystack.dav.protocol.*;
@@ -30,10 +33,15 @@ class AddressBooks {
   private final DeploymentProperties deployment;
   private final JdbcTemplate db;
   private final TransactionTemplate transactions;
-  private static final String ALLOW="OPTIONS, GET, HEAD, PUT, DELETE, COPY, MOVE, PROPFIND, PROPPATCH, MKCOL, REPORT, ACL";
+  private final AccountService accounts;
+  private final OpaqueTokenIntrospector introspector;
+  private static final Set<String> WRITES = Set.of("MKCOL","PUT","DELETE","PROPPATCH","ACL","COPY","MOVE");
   private final AddressAccess access;
 
-  AddressBooks(DeploymentProperties deployment, JdbcTemplate db, TransactionTemplate transactions) {
+  AddressBooks(DeploymentProperties deployment, JdbcTemplate db, TransactionTemplate transactions,
+      AccountService accounts, OpaqueTokenIntrospector introspector) {
+    this.accounts=accounts;
+    this.introspector=introspector;
     this.deployment=deployment;
     this.db=db;
     this.transactions=transactions;
@@ -75,7 +83,15 @@ class AddressBooks {
         if ("PUT".equals(request.getMethod())) throw new DavException(403,card("max-resource-size"));
         throw new DavException(413,null);
       }
-      result=transactions.execute(status -> dispatch(request,owner,path,body));
+      result=transactions.execute(status -> {
+        var reply=dispatch(request,owner,path,body);
+        // Recheck the authenticated actor after any upload or lock wait. An exception
+        // here rolls back content, dead properties, ACLs, indexes and history together.
+        if(WRITES.contains(request.getMethod()) && reply.status()<300 &&
+            (!accounts.isClientAccessCurrent(owner) || !CurrentClient.current(authentication,owner,db,introspector)))
+          throw new DavException(403,null);
+        return reply;
+      });
     } catch (DavException failure) {
       if (failure.condition()==null) result=new Reply(failure.status());
       else if(failure.requiredPrivilege()!=null)
@@ -88,9 +104,22 @@ class AddressBooks {
       }
     }
     response.setStatus(result.status());
-    if (request.getMethod().equals("OPTIONS") || result.status()==405) response.setHeader("Allow",ALLOW);
-    if(request.getMethod().equals("OPTIONS"))
-      response.setHeader("DAV","1, addressbook, extended-mkcol, sync-collection");
+    if (result.status()==405 || request.getMethod().equals("OPTIONS") && result.status()==200) {
+      var path=parts(request.getRequestURI());
+      boolean book=path.size()==3 && path.getFirst().equals("addressbooks");
+      boolean member=path.size()==4 && path.getFirst().equals("addressbooks");
+      String allow="OPTIONS, PROPFIND, REPORT";
+      if (book || member) allow+=", PROPPATCH, COPY, MOVE, DELETE";
+      if (book) allow+=", ACL";
+      if (member) allow+=", GET, HEAD, PUT";
+      response.setHeader("Allow",allow);
+      if (request.getMethod().equals("OPTIONS")) {
+        String dav="1, addressbook, extended-mkcol";
+        if (book || member) dav+=", access-control";
+        if (book) dav+=", sync-collection";
+        response.setHeader("DAV",dav);
+      }
+    }
     if (request.getMethod().equals("GET")||request.getMethod().equals("HEAD"))response.setHeader("Vary","Accept");
     if (result.type()!=null) response.setContentType(result.type());
     if (result.etag()!=null) response.setHeader("ETag",result.etag());
@@ -142,6 +171,45 @@ class AddressBooks {
     return result.isEmpty()?null:result.getFirst();
   }
 
+  // Take locks for all tagged resources before testing any list. Account rows
+  // serialize absent-book creation, book rows serialize absent-member creation.
+  private List<Book> lockBooks(UUID actor,Set<List<String>> scope,boolean lockNamespaces) {
+    var owners=new LinkedHashSet<UUID>();
+    owners.add(actor);
+    List<Object> keys=new ArrayList<>();
+    for (var book:scope) {
+      UUID id=namespace(book);
+      owners.add(id);
+      keys.add(id);
+      keys.add(book.get(2));
+    }
+    String accountsSql="SELECT id FROM public.accounts WHERE enabled AND id IN ("+
+        String.join(",",Collections.nCopies(owners.size(),"?"))+") ORDER BY id "+
+        (lockNamespaces?"FOR NO KEY UPDATE":"FOR SHARE");
+    var enabled=db.queryForList(accountsSql,UUID.class,owners.toArray());
+    if(!enabled.contains(actor))throw new DavException(403,null);
+    String query="SELECT * FROM public.address_books WHERE (owner_id,name) IN ("+
+        String.join(",",Collections.nCopies(scope.size(),"(?,?)"))+") ORDER BY id FOR UPDATE";
+    return db.query(query,books(actor),keys.toArray()).stream()
+        .filter(book->enabled.contains(book.rights.owner())).toList();
+  }
+
+  private void checkIf(DavIf condition,List<Book> locked) {
+    if(condition!=null && !condition.matchesStates(parts -> {
+      if(parts.size()>=3 && parts.getFirst().equals("addressbooks")) {
+        for (var target:locked) {
+          if(!target.rights.read() || !target.name().equals(parts.get(2))||!target.rights.owner().toString().equals(parts.get(1))) continue;
+          if(parts.size()==3)return DavIf.ResourceState.of(null,target.token());
+          if(parts.size()==4){
+            var other=find(target.id(),parts.getLast());
+            if(other!=null)return DavIf.ResourceState.of(other.etag(),null);
+          }
+        }
+      }
+      return DavIf.ResourceState.ABSENT;
+    })) throw new DavException(412,null);
+  }
+
   private Reply dispatch(HttpServletRequest r,UUID owner,List<String> path,byte[] body) {
     String method=r.getMethod();
     if (method.equals("OPTIONS")) return new Reply(200);
@@ -162,20 +230,23 @@ class AddressBooks {
     var targetOwner=namespace(destination);
     if (transfer && path.size()==3 && !targetOwner.equals(owner))
       throw new DavException(403,card("addressbook-collection-location-ok"));
-    // Serialize destination name creation, including an initially absent row.
-    if (method.equals("MKCOL") || transfer && path.size()==3) {
-      if (db.queryForList("SELECT id FROM public.accounts WHERE id=? AND enabled FOR NO KEY UPDATE",
-          UUID.class,owner).isEmpty()) throw new DavException(403,null);
-    }
-    // Both directions of a cross-book move acquire the same locks in the same order.
-    var locked=db.query("""
-        SELECT * FROM public.address_books WHERE (owner_id=? AND name=?) OR (owner_id=? AND name=?)
-        ORDER BY id FOR UPDATE
-        """,books(owner),sourceOwner,name,targetOwner,destination.get(2));
+    var headers=Collections.list(r.getHeaders("If"));
+    if(headers.size()>1) throw new DavException(400,null);
+    var scope=new LinkedHashSet<List<String>>();
+    scope.add(path.subList(0,3));
+    scope.add(destination.subList(0,3));
+    DavIf condition=headers.isEmpty()?null:DavIf.parse(headers.getFirst(),r.getRequestURI(),href->{
+      var key=parts(href);
+      if ((key.size()==3||key.size()==4) && key.getFirst().equals("addressbooks"))
+        scope.add(key.subList(0,3));
+      return key;
+    });
+    var locked=lockBooks(owner,scope,method.equals("MKCOL") || transfer && path.size()==3 || condition!=null);
     var rows=locked.stream().filter(b->b.rights.owner().equals(sourceOwner)&&b.name().equals(name)).toList();
     if (method.equals("MKCOL")) {
       if (!rows.isEmpty()) throw new DavException(405,d("resource-must-be-null"));
       HttpConditions.write(r).check(null);
+      checkIf(condition,locked);
       var mkcol=ExtendedMkcol.read(body,r.getContentType(),Set.of(d("collection"),card("addressbook")),
           key->protectedName(key,false));
       if(mkcol.failure()!=null)return new Reply(403,mkcol.failure());
@@ -201,20 +272,10 @@ class AddressBooks {
     if(Set.of("PUT","PROPPATCH","MOVE","DELETE").contains(method))book.rights.requireWrite(url(book));
     if(member && r.getRequestURI().endsWith("/")) throw new DavException(409,null);
     Entry existing=member?find(book.id(),path.getLast()):null;
-    String condition=r.getHeader("If");
-    if(condition!=null && !DavIf.parse(condition,r.getRequestURI(),this::parts).matchesStates(parts -> {
-      if(parts.size()>=3 && parts.getFirst().equals("addressbooks")) {
-        for (var target:locked) {
-          if(!target.name().equals(parts.get(2))||!target.rights.owner().toString().equals(parts.get(1))) continue;
-          if(parts.size()==3)return DavIf.ResourceState.of(null,target.token());
-          if(parts.size()==4){
-            var other=find(target.id(),parts.getLast());
-            if(other!=null)return DavIf.ResourceState.of(other.etag(),null);
-          }
-        }
-      }
-      return DavIf.ResourceState.ABSENT;
-    })) throw new DavException(412,null);
+    checkIf(condition,locked);
+    if (method.equals("DELETE") && !member && r.getHeader("Depth")!=null &&
+        (Collections.list(r.getHeaders("Depth")).size()!=1 || !r.getHeader("Depth").equals("infinity")))
+      throw new DavException(400,null);
     if(member && existing==null && !method.equals("PUT"))throw new DavException(404,null);
     if(method.equals("PROPFIND"))return properties(r,body,owner,path,book,existing);
     if(method.equals("REPORT")){
@@ -231,8 +292,12 @@ class AddressBooks {
             || is(query, NS, "addressbook-multiget") && !depth.equals("0"))
           throw new DavException(400, null);
         var selected = child(query, DAV, "prop");
-        if (selected != null)
-          for (var data : children(selected, NS, "address-data")) ContactQuery.version(data);
+        if (children(query).stream().filter(e -> is(e,DAV,"prop") || is(e,DAV,"allprop")
+            || is(e,DAV,"propname")).count()>1) throw new DavException(400,null);
+        if (selected != null) {
+          var data=child(selected,NS,"address-data");
+          if(data!=null) ContactQuery.version(data);
+        }
       }
       return report(owner,book,existing,query,depth);
     }
@@ -297,6 +362,29 @@ class AddressBooks {
     throw new DavException(405,null);
   }
 
+  // A bulk INSERT SELECT or rename must not bypass admission applied to a
+  // single-card transfer. Check legacy content before replacing the destination.
+  private Element transferFailures(Book source) {
+    var failures=add(document(),d("multistatus"));
+    db.query("SELECT name,uid,content,version FROM public.address_objects WHERE book_id=? ORDER BY name",
+        ps->{ps.setObject(1,source.id());ps.setFetchSize(8);},
+        (org.springframework.jdbc.core.RowCallbackHandler)rs->{
+          try {
+            Contact contact=Contact.parse(rs.getBytes("content"));
+            VCardRules.admit(contact,null);
+            if (!contact.uid().equals(rs.getString("uid")) || !contact.version().equals(rs.getString("version")))
+              throw Contact.invalid();
+          } catch (DavException invalid) {
+            if (invalid.status()!=403 || invalid.condition()==null) throw invalid;
+            var response=add(failures,d("response"));
+            text(response,d("href"),url(source)+DavUris.encode(rs.getString("name")));
+            text(response,d("status"),"HTTP/1.1 403 Forbidden");
+            add(add(response,d("error")),invalid.condition());
+          }
+        });
+    return failures;
+  }
+
   private Reply transferBook(HttpServletRequest request, UUID actor, Book source,
       List<String> destination, List<Book> locked) {
     boolean move = "MOVE".equals(request.getMethod());
@@ -304,8 +392,12 @@ class AddressBooks {
     String name = destination.getLast();
     Book previous = locked.stream().filter(book -> book.name().equals(name)
         && book.rights.owner().equals(actor)).findFirst().orElse(null);
+    if (previous != null && "F".equals(request.getHeader("Overwrite"))) throw new DavException(412, null);
+    if (!"0".equals(request.getHeader("Depth"))) {
+      var failures=transferFailures(source);
+      if (failures.hasChildNodes()) return new Reply(207,failures);
+    }
     if (previous != null) {
-      if ("F".equals(request.getHeader("Overwrite"))) throw new DavException(412, null);
       db.update("DELETE FROM public.address_books WHERE id=?", previous.id());
     }
     if (move) {
@@ -505,7 +597,7 @@ class AddressBooks {
 
   private Reply properties(HttpServletRequest req,byte[] body,UUID owner,List<String> path,Book book,Entry entry){
     String depth=req.getHeader("Depth");
-    if(!List.of("0","1").contains(depth==null?"":depth)) throw new DavException(403,d("propfind-finite-depth"));
+    if(Collections.list(req.getHeaders("Depth")).size()!=1 || !List.of("0","1").contains(depth==null?"":depth)) throw new DavException(403,d("propfind-finite-depth"));
     Element request=body.length==0?null:parse(body);
     if(request!=null && !is(request,DAV,"propfind"))throw new DavException(400,null);
     var root=add(document(),d("multistatus"));

@@ -121,6 +121,13 @@ downgrade that would discard those fields fails with a 415 response and
 the supported-address-data-conversion condition. Multiget reports that
 error on the affected member so the other contacts remain available.
 
+For v4 text identifiers, send `UID;VALUE=text:client-1`. The default UID
+type requires an absolute URI. Existing stored cards remain readable as
+submitted. Repair legacy malformed fields before copying or moving a book.
+Use the original version to retain CLASS, PID source mappings, conversion
+metadata and other fields without a lossless mapping. See the
+[conversion table](docs/conformance.md#address-data-and-query-decisions).
+
 Request supported-collation-set on either the book or a member. Omission
 and the special identifier `default` select `i;unicode-casemap`. The
 `i;ascii-casemap` collation folds only ASCII letters. Query requires a
