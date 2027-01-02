@@ -61,10 +61,9 @@ final class VCardValues {
     var name = field.name();
     String raw = field.value();
     var allowed = types(name,v4);
-    var kind = valueType(params,allowed);
+    var kind = valueType(params,allowed,v4);
     if (!v4 && !params.containsKey("VALUE") && (name.equals("REV") || name.equals("BDAY")))
       kind = raw.contains("T") ? "date-time" : "date";
-    if (!v4 && kind.equals("ptext") && allowed.contains("text")) kind="text";
     VCardParameters.validate(name,kind,params,v4,!allowed.isEmpty() || name.equals("CLIENTPIDMAP") || name.equals("GEO"));
     if (!allowed.isEmpty() && !allowed.contains(kind)) throw invalid();
     if (params.containsKey("VALUE") && !kind.matches("[a-zA-Z0-9-]+")) throw invalid();
@@ -170,8 +169,13 @@ final class VCardValues {
     catch (IllformedLocaleException malformed) { throw invalid(); }
   }
 
-  private static String valueType(Map<String,List<String>> params,List<String> allowed) {
-    if (params.containsKey("VALUE")) return params.get("VALUE").getFirst().toLowerCase(Locale.ROOT);
+  private static String valueType(Map<String,List<String>> params,List<String> allowed,boolean v4) {
+    if (params.containsKey("VALUE")) {
+      var kind=params.get("VALUE").getFirst().toLowerCase(Locale.ROOT);
+      // RFC 2426 §4 text-param. Admission and filtering must agree about
+      // which escapes, list delimiters and structured components apply.
+      return !v4 && kind.equals("ptext") && allowed.contains("text") ? "text" : kind;
+    }
     if (params.containsKey("ENCODING")) return "binary";
     return allowed.isEmpty() ? "" : allowed.getFirst();
   }
@@ -179,7 +183,7 @@ final class VCardValues {
   // Query the individual components of compound and list properties. Only TEXT has
   // backslash escapes. In particular commas inside data URIs are not list delimiters.
   static List<String> search(Contact.Field field, boolean v4) {
-    var kind = valueType(VCardRules.parameters(field.raw(),v4),types(field.name(),v4));
+    var kind = valueType(VCardRules.parameters(field.raw(),v4),types(field.name(),v4),v4);
     return switch (kind) {
       case "text","phone-number","" -> decoded(field,false,v4);
       case "date","time","date-time","date-and-or-time","integer","float" ->

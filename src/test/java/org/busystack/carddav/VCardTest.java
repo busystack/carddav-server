@@ -146,6 +146,23 @@ class VCardTest {
     assertThat(query(Contact.parse(converted),"NOTE","A;B;C\\;D",false)).isTrue();
   }
 
+  @Test void legacyExplicitPtextMatchesDecodedTextListsAndComponents() {
+    var bytes=source("3.0","NOTE;VALUE=PTEXT:City\\, State\\nOffice\r\n"
+        +"ORG;VALUE=ptext:Friends\\; Family;Division\r\nCATEGORIES;VALUE=ptext:A\\,B,C");
+    for (var input:List.of(bytes,ContactQuery.convert(bytes,"4.0"))) {
+      var card=Contact.parse(input);
+      VCardRules.admit(card,null);
+      assertThat(query(card,"NOTE","City, State\nOffice",false)).isTrue();
+      assertThat(query(card,"NOTE","City\\, State\\nOffice",false)).isFalse();
+      assertThat(query(card,"ORG","Friends; Family",false)).isTrue();
+      assertThat(query(card,"ORG","Division",false)).isTrue();
+      assertThat(query(card,"CATEGORIES","A,B",false)).isTrue();
+      assertThat(query(card,"CATEGORIES","B",false)).isFalse();
+      assertThat(query(card,"CATEGORIES","C",true)).isFalse();
+    }
+    invalid("4.0","NOTE;VALUE=ptext:unsupported");
+  }
+
   @Test void textEscapesAndDelimitersAreDistinctAndNegationCoversTheList() {
     var card=valid("4.0","NOTE:line1\\nline2\\\\back\r\nCATEGORIES:A\\,B,C\r\n"
         +"ORG:Friends\\; Fam\r\n ily;Division\r\nPHOTO:data:image/png;base64,QUJD\r\n"
