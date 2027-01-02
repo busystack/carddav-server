@@ -2,7 +2,7 @@
 
 This tracks the development candidate. A row maps an obligation to a test
 and describes its scope. Use the CI run for the exact commit as the pass
-record. Missing rows and partial coverage remain open for release review.
+record. The coordinated evidence binds results to each application, common JAR and POM digest.
 
 Run `./mvnw clean verify` with the staged common repository as described in
 the README. `AddressBooksIT` runs an HTTPS server at /team with
@@ -18,20 +18,113 @@ the CardDAV 308 destination at the origin.
 All three check absolute current-user-principal hrefs and run the browser,
 device credential, local PKCE and real-provider scenarios independently.
 
-[Machine-readable regression map](requirements.tsv) links stable requirement IDs to
+[Machine-readable requirements matrix](requirements.tsv) links stable requirement IDs to
 test methods. TEST_DEFINED identifies an executable assertion. A particular source
 revision must supply its own Surefire and Failsafe results and common artifact pin.
 
-The DAV root, principal collection, individual principal, address book home,
-book and contact expose the access-control token on OPTIONS. Only the book
-advertises the ACL method and synchronization report. The HTTPS test
+The DAV root, principal collection, individual principal, address book
+namespace, home, book and contact expose classes 1 and 3 and the access-control
+token on OPTIONS. Only the book advertises the ACL method and
+synchronization report. The HTTPS test
 `accessControlDiscoveryCoversTheDavNamespaceWithoutExtendingAclWrites`
-checks this distinction under RFC 3744 §7.2.
+checks this distinction under RFC 3744 §7.2. Class 2 locking is outside the
+selected profile. Clients use strong ETags and conditional writes.
+
+The XML tests model the privilege tree separately from production code.
+Anywhere DAV:write appears it aggregates write-properties, write-content,
+bind and unbind. The leaves are abstract. A card cannot contain child
+resources. A writer may remove a card from a shared book but cannot remove
+the book from the owner’s home. A server administrator has no implicit
+access to another person’s address books. The owner’s protected ACE
+and inherited card grants participate in readback and principal reports.
+The ACL method replaces only the book’s editable grants. It rejects deny,
+inversion, protected or inherited ACEs and unsupported grant combinations
+before deleting the old grants.
+
+Principal matching and href expansion can traverse books outside the
+request target. Their card queries compare the book’s current access epoch
+with the epoch used to check access. Revocation closes that view even
+when the same reader is subsequently granted access again. The regression
+test pauses between discovering a book and using that decision to resolve
+a later contact, then checks a fresh grant independently.
+
+The root and address book namespace expose membership and read-only
+discovery. The home permits member creation through extended MKCOL.
+A missing parent in the actor’s namespace fails PUT with 409. A foreign
+unavailable parent gives 404. The controller rejects unexpected entities
+on GET, HEAD, COPY, MOVE, DELETE and OPTIONS, and partial PUT has no
+replacement semantics. Permission checks precede conditional evaluation,
+including collection MOVE. Incoming XML honors HTTP charset and BOM
+precedence. Optional foreign command subtrees do not change the meaning
+of recognized selectors.
+
+## Reading the requirements matrix
+
+The VC3 and VC4 identifiers map the two wire grammars and conversion
+directions to the independent fixtures in
+`src/test/resources/vcard-profile.tsv`. Each fixture supplies a complete
+property line and one of three expected outcomes. An equals sign retains
+the entire line, a replacement line specifies the target representation,
+and 415 requires the named conversion precondition. The fixture adapter
+supplies required fields and group kind for MEMBER. It checks exact source
+round trips, incompatible VALUE overrides, missing mandatory properties,
+duplicate singleton behavior, and the expected conversion result before
+accepting a fixture. A 415 applies to that particular combination of fields,
+parameters and values. For example, BDAY with a full date maps to v3 while
+a partial birthday cannot be represented.
+
+The [IANA vCard Elements registry](https://www.iana.org/assignments/vcard-elements/)
+dated 13 January 2026 has 50 property names, 27 parameter names and
+13 value types. The VC4, VCP and VCT rows cover those three sets. The
+generated wire cases exercise each enumerated kind, grammatical gender,
+phone, relationship, address type, phonetic system and skill level. They
+also check the required web or mail reference and preference rules when
+a contact offers several methods under RFC 8605 §2.1.
+
+VCP entries describe shared parameter rules. For each property, the
+parameter list identifies field-specific rules. Explicit VALUE must agree
+with the declared grammar. The general RFC 9554 metadata parameters,
+repeatable-field ordering and extension parameters also apply within their
+own scope. Fields with undocumented extension semantics are preserved
+without guessing their meaning. Extension values with declared scalar
+types are checked. PROP-ID is scoped by property name. ALTID, PID,
+CLIENTPIDMAP and pronunciation relationships are checked across the card.
+
+CARD entries trace the HTTPS dispatcher, method-specific resource rules,
+reported properties, transaction boundaries and failure paths. The
+shared library matrix also applies to authentication, directory reports,
+validators, XML processing and synchronization. TEST_DEFINED rows identify
+versioned assertions. Only corresponding executed cases with the same
+source and artifact identities count toward qualification.
+
+## Class 3 review
+
+The selected profile is RFC 4918 §§18.1 and 18.3. The Appendix F review
+covers the following wire-level changes in addition to the method rows.
+
+| Requirement | Server behavior and verification |
+| --- | --- |
+| F.1 allprop, include and finite depth | The named selector tests cover hidden live properties and explicit inclusion. PROPFIND on a collection accepts 0 and 1 and rejects infinity with propfind-finite-depth. The traversal depth is ignored for contacts and individual principals. CardDAV REPORT retains its explicit Depth requirements. |
+| F.1 path forms, error documents and UTF-16 | The Class 3 HTTPS test uses tagged absolute paths, both URI forms in Destination, a UTF-16 BOM overriding the media charset and a UTF-16BE request. Failing conversion, property update and recursion tests inspect the individual error elements. |
+| F.2 resource URLs | Multiget resolves same-origin paths against the public URL. Responses use absolute hrefs and suppress duplicate entries for each canonical URL. External links yield isolated failures without dereferencing them. A successful slashless collection request includes Content-Location. |
+| F.2 property persistence and authorization | The Class 3 test verifies inherited language, nested namespaces, mixed whitespace, writable displayname, HTTP date format and transfer behavior. It rejects nested XML on displayname and addressbook-description before applying a change. A legacy propertybehavior entity gives 415. The conditional tests check permission errors before stale conditions. |
+| F.3 namespaces and request headers | Depth does not propagate request preconditions to members. Collection hierarchy is independent of the request spelling. The obsolete source property is absent. The application emits no 102, Status-URI, lock timeout or multistatus redirect entries. |
+| F.1–F.3 locking | Neither LOCK nor UNLOCK is in the selected method set. Sections 6–7, 9.10–11 and the locking changes in Appendix F apply to the separate Class 2 profile. |
+
+The application implements SHA-256 Digest and limits Basic to protected
+transport. The TLS-enabled integration suite uses separate application
+credentials, a disposable CA and a real Digest client. Packaged standalone
+and federated runs verify discovery for both credential types on seven
+resources. A deployment may disable the Digest challenge. The Basic
+profile uses the same DAV resource implementation and access decisions.
+Do not send Basic credentials in plaintext.
 
 ## Address data and query decisions
 
 `Contact` keeps unfolded field syntax separate from submitted octets. ez-vcard
-0.12.3 checks the enclosing card and core model. Because ez-vcard can use a raw
+0.12.3 checks the mandatory core model. Inline XML uses the bounded DAV
+XML parser. A nested v3 AGENT uses a separate card parse with an optional
+nested UID and a maximum of eight nesting levels. Because ez-vcard can use a raw
 property after issuing a warning, `VCardValues` validates wire types independently
 on admission. Its `types` table gives the default followed by permitted alternatives.
 The Java model is never serialized over authoritative data. Each projected
@@ -46,14 +139,17 @@ its own href and error. It does not discard results for other contacts.
 | URL, SOURCE, IMPP, FBURL, CALADRURI, CALURI | Retain URI with v4 comma escaping. | Undo URI comma escaping. |
 | BDAY, REV | Convert complete ISO dates and times to basic syntax. Reject fractional seconds or a date-only revision. | Accept complete dates and times. Mark a birthday with time as date-time. Reject partial or textual birthdays. |
 | TEL | Keep telephone text. | Keep text or simple tel URI number. Reject unsupported URI schemes and parameters. |
-| PHOTO, SOUND, LOGO | Map URI media. Reject unsupported binary encodings and media types. | Mark URI media with VALUE=uri. |
+| PHOTO, SOUND, LOGO | Map typed URI media. An inline image or sound can become a data URI when its media signature agrees. | Mark URI media with VALUE=uri and retain compatible subtypes. |
+| LABEL | Combine one matching formatted label and address within a group when delivery types and languages agree. Reject ambiguous or unpaired labels. | Restore a separate formatted address label when its association is unambiguous. |
+| GEO | Map the latitude and longitude to a geo URI. | Map plain coordinate pairs. Reject unrepresentable altitude, uncertainty and other URI information. |
+| TZ | Convert signed HH:MM offsets to the v4 basic form. Preserve textual zones. | Restore the colon and explicit text type. Reject a zone URI. |
 | KEY | The v3 default is binary. Inline binary requires ENCODING=b. Only explicit text maps to VALUE=text. | The v4 default is URI. Only explicit text maps to VALUE=text in v3. |
 | CHARSET, ENCODING | Accept UTF-8 in the HTTP Content-Type. Reject inline CHARSET and conflicts between ENCODING=b and VALUE. | Neither parameter is allowed on a v4 property. |
-| CLASS, NAME, PROFILE, LABEL, SORT-STRING, MAILER, AGENT | Reject conversion. No lossless target mapping is implemented. | Outside the common mapping. |
+| CLASS, NAME, PROFILE, SORT-STRING, MAILER, AGENT, CAPURI | Reject conversion. No lossless target mapping is implemented. | Outside the common mapping. |
 | KIND, MEMBER, RELATED, CLIENTPIDMAP, JSPROP, all other non-X properties outside the allowlist | Reject conversion. | Reject conversion. |
 | TYPE, PREF, LANGUAGE | Preserve supported tokens and language. Map TYPE=pref to PREF=1. Reject obsolete ADR type values. | Preserve supported tokens and language. Only PREF=1 on ADR, TEL or EMAIL maps to TYPE=PREF. |
 | PID, ALTID, JSCOMPS, SORT-AS and other unhandled non-X parameters | Reject conversion. | Reject conversion. |
-| X- properties and parameters | Preserve occurrences and parameter lists when escaping is compatible. | Same. Reject nonportable parameter escapes. |
+| X- properties and parameters | Preserve occurrences and parameter lists when escaping is compatible. | Preserve literal carets, reject embedded quotes or line breaks that v3 cannot encode. |
 
 For v3 EMAIL the optional PREF flag follows the email type. A v4 EMAIL with
 multiple distinct types cannot preserve them all in that representation.
@@ -113,7 +209,7 @@ Section numbers refer to [RFC 6352](https://datatracker.ietf.org/doc/html/rfc635
 
 | Sections | Mechanism and operator-visible behavior | Verification |
 | --- | --- | --- |
-| §§1–3, 6.1, 8, 13 | AddressBooks advertises the addressbook token, extended MKCOL and supported reports. HTTPS is required on the public URL. The TLS profile exercises separate credentials and allows no human password for DAV. Complete Class 3 and ACL assessment remains open. | collectionMetadataAndDiscoverySurviveCopiesAndRenames, reportDiscoveryPreconditionsAndLimitedQueriesOnBooksAndMembers, passkeys.mjs |
+| §§1–3, 6.1, 8, 13 | AddressBooks advertises the addressbook token, extended MKCOL and supported reports. HTTPS is required on the public URL. The TLS profile exercises separate credentials and allows no human password for DAV. The discovery, privilege tree, entity handling and condition ordering checks run against the HTTPS endpoint. | collectionMetadataAndDiscoverySurviveCopiesAndRenames, reportDiscoveryPreconditionsAndLimitedQueriesOnBooksAndMembers, passkeys.mjs |
 | §§5.2, 6.3.1, 6.3.2.1 | Each address book is both a DAV collection and a CARDDAV addressbook. Only single address objects are accepted inside it. MKCOL and transfers into a nested location fail with addressbook-collection-location-ok. | collectionMetadataAndDiscoverySurviveCopiesAndRenames, collectionTransfersRespectDepthNamespacePropertiesAndGrantBoundaries |
 | §§6.2.1–3, 8.3.1 | AddressBooks permits an international addressbook-description. It protects max-resource-size, supported-address-data and supported-collation-set. The values survive depth-infinity copy and rename. A failed update leaves the old description intact. Explicit selection retrieves these values, allprop omits them. | collectionMetadataAndDiscoverySurviveCopiesAndRenames |
 | §§6.3.2.1–3 | VCardRules checks the media version. AddressBooks enforces size, one card, UID uniqueness and replacement restrictions. On a successful untransformed PUT the validator describes the whole resource. A converted GET has a separate strong validator and Vary Accept. | isolatedBooksPreserveOriginalVcardsAndRejectUidConflicts, mediaParametersAndCardinalityAreCheckedBeforeUpdatingTheVersion, negotiatedRepresentationsAndOrderedPropertyChangesPreserveTheSource |
@@ -133,7 +229,27 @@ requires Depth 0 for addressbook-multiget despite the contradictory examples.
 The grouped filter and projection test accepts Depth 0 and rejects Depth 1.
 The report discovery test checks that address-data is absent from allprop.
 
+The matrix uses E-prefixed verified errata from the RFC Editor catalogue.
+Held or reported alternatives do not supersede published grammar. Rejected
+changes are excluded. In particular, E8652 provides a quoted service name
+example, and E8786 orders the address number and street references in the
+JSCOMPS example. The tests verify both examples without applying JSContact
+patches. RFC 9982 registers the metadata and updates JSContact conversion.
+It does not relax the CardDAV UID requirement.
+
 ## Recovery of an installed service
+
+The restore script streams the archive, structural validation, credential
+invalidation, and epoch rotation through one database transaction. It
+requires the supported common history and CardDAV histories through V4
+or V5. A failed producer never emits COMMIT. Before a successful restore,
+the package test exercises both a truncated archive and a structurally
+incomplete dump with valid checksums. Each failed restore must leave the
+target empty. The successful path checks current contacts against their
+latest history, restores the source metadata, and discards page tokens.
+V5 also rotates the synchronization epoch on account disable, re-enable
+and recovery. A restored revision number cannot resurrect an old token.
+
 
 The root HTTPS browser job creates a contact and a namespaced property through
 DAV. It stops the source application, backs it up, restores into a second
@@ -145,14 +261,26 @@ passkeys, checks exact content and properties with new credentials and
 requires pre-restore credentials to remain invalid. The second identity
 must still be unable to read the first identity's private resource.
 
-## Qualification boundary
+## Limits and profile choices
 
-The value index covers property occurrences including extensions. The final
-filter scans submitted cards so a non-indexed parameter cannot disappear.
-The server bounds each query at 1,000 matches and each card at 4,096 fields.
-Large address books need separate latency and memory measurements.
-The tests above do not yet cover every vCard grammar rule, extension
-conversion, collation edge case, ACL privilege, discovery environment,
-concurrent writer or recovery scenario. No scheduling, DeltaV, JSContact
-or Class 2 capability is offered. Full Class 3 qualification, a complete
-normative and errata review and final release approval remain open.
+The value index retains property occurrences including extensions. The
+query tests compare a complete list of expected hrefs with matches from
+a sparse parameter on 1,201 contacts. The final match lies beyond the
+1,000-result response limit. The HTTPS test logs the measured elapsed
+time and JVM memory limit and separately checks a broad query for 1,000
+matches plus the 507 marker. One card is limited to 1 MiB and 4,096 fields.
+The application reads result rows in batches of eight. Initial and
+incremental synchronization support level 1. Higher traversal levels
+are rejected. Completed revisions retain their history, while intermediate
+pages expire after 24 hours.
+
+Ordinary collections use discovery, ACL and expansion reports. CardDAV
+query and multiget apply to address books and cards as allowed by RFC
+6352 §8.2. The server does not assign address cards to login accounts.
+A principal-address without a corresponding card is absent. Historical
+data has no reliable resource creation timestamp, so the optional
+creationdate value is left undefined. Content-Language is absent when
+the representation has no HTTP language header. The DAV entities do
+not implement scheduling, DeltaV version histories, jCard or a
+JSContact endpoint. Browser and provider observations belong to their
+separate packaged acceptance runs.

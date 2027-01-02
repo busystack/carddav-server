@@ -58,6 +58,7 @@ class AddressBooksIT {
   @LocalServerPort int port;
   @Autowired AccountService accounts;
   @Autowired JdbcTemplate jdbc;
+  @Autowired AddressBooks controller;
   @Autowired org.springframework.transaction.PlatformTransactionManager transactions;
   UUID alice, bob;
   String aliceAuth, bobAuth, home;
@@ -786,11 +787,11 @@ class AddressBooksIT {
     String book=home+"options/",member=book+"contact.vcf";
     createBook(book);
     assertThat(sendAs("PUT",member,contact("options"),aliceAuth).statusCode()).isEqualTo(201);
-    for (String target:List.of("/",home,"/principals/","/principals/"+alice+"/",book,member)) {
+    for (String target:List.of("/","/addressbooks/",home,"/principals/","/principals/"+alice+"/",book,member)) {
       var reply=sendAs("OPTIONS",target,"",aliceAuth);
       assertThat(reply.statusCode()).as(target).isEqualTo(200);
       var dav=List.of(reply.headers().firstValue("DAV").orElseThrow().split(",\\s*"));
-      assertThat(dav).as(target).contains("1","access-control","addressbook");
+      assertThat(dav).as(target).contains("1","3","access-control","addressbook").doesNotContain("2");
       var allow=List.of(reply.headers().firstValue("Allow").orElseThrow().split(",\\s*"));
       assertThat(allow.contains("ACL")).as(target).isEqualTo(target.equals(book));
       assertThat(dav.contains("sync-collection")).as(target).isEqualTo(target.equals(book));
@@ -1026,6 +1027,30 @@ class AddressBooksIT {
   }
 
   @Test
+  void reportReferencesCannotFetchCardsThroughAnObsoleteVisibilityDecision() throws Exception {
+    String book=home+"referenced/";
+    createBook(book);
+    assertThat(sendAs("ACL",book,acl(bob,false),aliceAuth).statusCode()).isEqualTo(200);
+    var observed=controller.visibleBooks(bob).getFirst();
+    assertThat(sendAs("PUT",book+"first",contact("original"),aliceAuth).statusCode()).isEqualTo(201);
+    var names=new java.util.ArrayList<String>();
+    controller.visitCards(observed,null,entry->names.add(entry.name()));
+    assertThat(names).containsExactly("first");
+    names.clear();
+    // Pause discovery after resolving the book but before dereferencing it.
+    assertThat(sendAs("ACL",book,"<acl xmlns='DAV:'/>",aliceAuth).statusCode()).isEqualTo(200);
+    assertThat(sendAs("PUT",book+"after",contact("new"),aliceAuth).statusCode()).isEqualTo(201);
+    controller.visitCards(observed,null,entry->names.add(entry.name()));
+    controller.visitCards(observed,"after",entry->names.add(entry.name()));
+    assertThat(names).isEmpty();
+    assertThat(sendAs("ACL",book,acl(bob,false),aliceAuth).statusCode()).isEqualTo(200);
+    controller.visitCards(observed,"after",entry->names.add(entry.name()));
+    assertThat(names).isEmpty();
+    controller.visitCards(controller.visibleBooks(bob).getFirst(),"after",entry->names.add(entry.name()));
+    assertThat(names).containsExactly("after");
+  }
+
+  @Test
   void disablingAnyParticipantOrRecoveryInvalidatesCursorsAndCompletedTokens() throws Exception {
     var book=home+"tokens/";
     createBook(book);
@@ -1053,5 +1078,358 @@ class AddressBooksIT {
       }
       assertThat(sendAs("GET",book+"a","",aliceAuth).body()).isEqualTo(contact("a"));
     }
+  }
+
+  @Test
+  void rejectIgnoredEntitiesBeforeMutationAndAuthorizeBeforeConditions() throws Exception {
+    var book=home+"entities/";
+    var item=book+"0";
+    createBook(book);
+    var card=contact("original");
+    var etag=sendAs("PUT",item,card,aliceAuth).headers().firstValue("ETag").orElseThrow();
+    var before=token(page(book,""));
+    for(String method:List.of("GET","HEAD","DELETE","COPY","MOVE","OPTIONS")){
+      var answer=sendAs(method,item,"unexpected",aliceAuth,"Destination","/team/dav"+book+"other");
+      assertThat(answer.statusCode()).as(method).isEqualTo(415);
+    }
+    assertThat(sendAs("GET",book+"other","",aliceAuth).statusCode()).isEqualTo(404);
+    assertThat(sendAs("PUT",item,card,aliceAuth,"Content-Range","bytes 0-1/2").statusCode()).isEqualTo(400);
+    assertThat(sendAs("PUT",item,card,aliceAuth,"Content-Encoding","gzip").statusCode()).isEqualTo(415);
+    var current=sendAs("GET",item,"",aliceAuth);
+    assertThat(current.body()).isEqualTo(card);
+    assertThat(current.headers().firstValue("ETag")).hasValue(etag);
+    assertThat(token(page(book,before))).isEqualTo(before);
+    String modified=current.headers().firstValue("Last-Modified").orElseThrow();
+    var cached=sendAs("GET",item,"",aliceAuth,"If-Modified-Since",modified);
+    assertThat(cached.statusCode()).isEqualTo(304);
+    assertThat(cached.headers().firstValue("ETag")).hasValue(etag);
+    assertThat(sendAs("GET",item,"",aliceAuth,"If-None-Match","\"other\"","If-Modified-Since",modified)
+        .statusCode()).isEqualTo(200);
+    var head=sendAs("HEAD",item,"",aliceAuth);
+    assertThat(head.body()).isEmpty();
+    assertThat(head.headers().firstValue("Last-Modified")).hasValue(modified);
+    assertThat(head.headers().firstValueAsLong("Content-Length")).hasValue(card.getBytes(StandardCharsets.UTF_8).length);
+    for(String target:List.of("/",home,"/principals/",book,item)) {
+      assertThat(sendAs("PROPFIND",target,"",aliceAuth,"Depth","0","If-None-Match","*")
+          .statusCode()).as(target).isEqualTo(412);
+      assertThat(sendAs("PROPFIND",target,"",aliceAuth,"Depth","0","If","([\"missing\"])")
+          .statusCode()).as(target).isEqualTo(412);
+    }
+    for(String condition:List.of("wrong","([\"stale\"])")){
+      assertThat(sendAs("DELETE",item,"",bobAuth,"If",condition).statusCode()).isEqualTo(404);
+      assertThat(sendAs("GET",book+"missing","",aliceAuth,"If",condition).statusCode()).isEqualTo(404);
+    }
+    assertThat(sendAs("ACL",book,acl(bob,true),aliceAuth).statusCode()).isEqualTo(200);
+    for(String condition:List.of("wrong","([\"stale\"])")){
+      var denied=sendAs("MOVE",book,"",bobAuth,"Destination","/team/dav/addressbooks/"+bob+"/renamed/",
+          "If",condition,"If-Match","\"stale\"");
+      assertThat(denied.statusCode()).isEqualTo(403);
+      assertThat(denied.body()).contains("need-privileges","unbind");
+    }
+    assertThat(sendAs("GET",item,"",aliceAuth).body()).isEqualTo(card);
+  }
+
+  @Test
+  void xmlMediaTypesAndMixedContentAreCheckedBeforeFilterExecution() throws Exception {
+    String book=home+"charset/";
+    createBook(book);
+    String update="<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        +"<propertyupdate xmlns='DAV:'><set><prop><label xmlns='urn:city'>Zürich</label></prop></set></propertyupdate>";
+    var patch=request(book,aliceAuth).header("Content-Type","application/xml; charset=ISO-8859-1")
+        .method("PROPPATCH",HttpRequest.BodyPublishers.ofString(update,StandardCharsets.ISO_8859_1));
+    assertThat(http.send(patch.build(),HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(207);
+    assertThat(sendAs("PROPFIND",book,"",aliceAuth,"Depth","0").body()).contains("Zürich");
+    assertThat(sendAs("PROPPATCH",book,update,aliceAuth,"Content-Type","text/vcard").statusCode()).isEqualTo(415);
+    String root="<addressbook-query xmlns='"+Contact.NS+"' xmlns:D='DAV:'>";
+    for (var selector:List.of("<address-data>literal</address-data>",
+        "<address-data><prop name='N'>literal</prop></address-data>","<D:getetag>literal</D:getetag>")){
+      var query=root+"<D:prop>"+selector+"</D:prop><filter/></addressbook-query>";
+      assertThat(sendAs("REPORT",book,query,aliceAuth,"Depth","1").statusCode()).isEqualTo(400);
+    }
+    for (var filter:List.of("<is-not-defined>x</is-not-defined>","<param-filter name='TYPE'>x</param-filter>",
+        "<param-filter name='TYPE'><is-not-defined>x</is-not-defined></param-filter>")){
+      var query=root+"<filter><prop-filter name='EMAIL'>"+filter+"</prop-filter></filter></addressbook-query>";
+      assertThat(sendAs("REPORT",book,query,aliceAuth,"Depth","1").body()).contains("supported-filter");
+    }
+    for (var limit:List.of("0","0001","9".repeat(90),"+1","-1","３")){
+      var query=root+"<filter/><limit><nresults>"+limit+"</nresults></limit></addressbook-query>";
+      assertThat(sendAs("REPORT",book,query,aliceAuth,"Depth","1").statusCode())
+          .as(limit).isEqualTo(limit.matches("[0-9]+")?207:400);
+    }
+  }
+
+  @Test
+  void malformedSyncAndExpiredPagesDoNotAdvanceWatermarks() throws Exception {
+    String book=home+"expired/";
+    createBook(book);
+    for(String member:List.of("a","b")) assertThat(sendAs("PUT",book+member,contact(member),aliceAuth).statusCode()).isEqualTo(201);
+    var first=token(page(book,""));
+    var last=token(page(book,first));
+    String report="<sync-collection xmlns='DAV:'><sync-token/><sync-level>1</sync-level>"
+        +"<prop><getetag/></prop></sync-collection>";
+    for(String broken:List.of(report.replace("<sync-token/>",""),report.replace("<sync-token/>","<sync-token/><sync-token/>"),
+        report.replace("<prop><getetag/></prop>",""),report.replace("<prop>","<limit/><prop>"),
+        report.replace("<prop>","<limit><nresults>+1</nresults></limit><prop>"),report.replace("<prop>","<prop>data")))
+      assertThat(sendAs("REPORT",book,broken,aliceAuth,"Depth","0").statusCode()).as(broken).isEqualTo(400);
+    var unsupported=sendAs("REPORT",book,report.replace(">1<",">infinite<"),aliceAuth,"Depth","0");
+    assertThat(unsupported.statusCode()).isEqualTo(403);
+    assertThat(unsupported.body()).contains("sync-traversal-supported");
+    jdbc.update("UPDATE public.contact_pages SET expires_at=now()-interval '1 day' WHERE id=?",
+        UUID.fromString(first.substring(first.lastIndexOf(':')+1)));
+    var expired=sendAs("REPORT",book,report.replace("<sync-token/>","<sync-token>"+first+"</sync-token>"),aliceAuth,"Depth","0");
+    assertThat(expired.statusCode()).isEqualTo(403);
+    assertThat(expired.body()).contains("valid-sync-token").doesNotContain("getetag");
+    var fresh=token(page(book,""));
+    assertThat(fresh).isNotEqualTo(first);
+    assertThat(token(page(book,fresh))).isEqualTo(last);
+    assertThat(token(page(book,last))).isEqualTo(last);
+  }
+
+  @Test
+  void exhaustiveLargeBookQueryDoesNotTruncateTheCandidateSet() throws Exception {
+    String book=home+"large/";
+    createBook(book);
+    UUID id=jdbc.queryForObject("SELECT id FROM public.address_books WHERE owner_id=? AND name='large'",UUID.class,alice);
+    int total=1201;
+    // Give the in-memory matcher independent data, including a rare parameter
+    // that is not indexed. The final match is beyond the response limit.
+    jdbc.update("""
+        INSERT INTO public.address_objects(book_id,name,uid,content,version,etag)
+        SELECT ?,lpad(i::text,4,'0')||'.vcf','urn:uuid:'||i,
+          convert_to('BEGIN:VCARD'||chr(13)||chr(10)||'VERSION:4.0'||chr(13)||chr(10)||
+            'UID:urn:uuid:'||i||chr(13)||chr(10)||'FN:Entry '||i||chr(13)||chr(10)||
+            'NOTE:'||repeat('x',1024)||chr(13)||chr(10)||
+            'item1.X-LOCAL;X-CATEGORY='||CASE WHEN i%23=0 OR i=? THEN 'Équipe' ELSE 'Local' END||
+            ':one'||chr(13)||chr(10)||'END:VCARD'||chr(13)||chr(10),'UTF8'),
+          '4.0',chr(34)||i||chr(34)
+          FROM generate_series(1,?) i
+        """,id,total,total);
+    jdbc.update("""
+        INSERT INTO public.contact_changes(book_id,revision,name,content,etag,version,modified_at)
+        SELECT book_id,row_number() OVER (ORDER BY name),name,content,etag,version,modified_at
+          FROM public.address_objects WHERE book_id=?
+        """,id);
+    jdbc.update("UPDATE public.address_books SET revision=? WHERE id=?",total,id);
+    String query="<addressbook-query xmlns='"+Contact.NS+"' xmlns:D='DAV:'><D:prop><D:getetag/></D:prop>"
+        +"<filter><prop-filter name='X-LOCAL'><param-filter name='X-CATEGORY'><text-match match-type='equals'>"
+        +"équipe</text-match></param-filter></prop-filter></filter></addressbook-query>";
+    long start=System.nanoTime();
+    var response=sendAs("REPORT",book,query,aliceAuth,"Depth","1");
+    assertThat(response.statusCode()).isEqualTo(207);
+    var xml=org.busystack.dav.protocol.DavXml.parse(response.body().getBytes(StandardCharsets.UTF_8));
+    var expected=new java.util.ArrayList<String>();
+    for (int i=1;i<=total;i++) if (i%23==0||i==total)
+      expected.add("https://calendar.example/team/dav"+book+String.format(java.util.Locale.ROOT,"%04d.vcf",i));
+    assertThat(children(xml,"response")).extracting(e->single(e,"href").getTextContent()).containsExactlyElementsOf(expected);
+    long elapsed=System.nanoTime()-start;
+    System.out.printf("CardDAV exhaustive search cards=%d matches=%d heapLimitBytes=%d elapsedMillis=%d%n",
+        total,expected.size(),Runtime.getRuntime().maxMemory(),elapsed/1000000);
+    String all=query.replaceAll("<prop-filter.*</prop-filter>","");
+    var limited=sendAs("REPORT",book,all,aliceAuth,"Depth","1");
+    assertThat(limited.statusCode()).isEqualTo(207);
+    var limitXml=org.busystack.dav.protocol.DavXml.parse(limited.body().getBytes(StandardCharsets.UTF_8));
+    assertThat(children(limitXml,"response")).hasSize(1001);
+    assertThat(limited.body()).contains("507 Insufficient Storage","number-of-matches-within-limits")
+        .doesNotContain("1001.vcf");
+    assertThat(sendAs("REPORT",book,query,bobAuth,"Depth","1").statusCode()).isEqualTo(404);
+  }
+
+  @Test
+  void namespaceAclAndPrincipalReportsHonorVisibleMembership() throws Exception {
+    String book=home+"groups/";
+    var root=sendAs("PROPFIND","/","",aliceAuth,"Depth","1");
+    assertThat(root.body()).contains("/team/dav/addressbooks/","/team/dav/principals/").doesNotContain(home);
+    var homes=sendAs("PROPFIND","/addressbooks/","",aliceAuth,"Depth","1");
+    assertThat(homes.body()).contains(home).doesNotContain(bob.toString());
+    assertThat(sendAs("PUT",book+"absent",contact("absent"),aliceAuth).statusCode()).isEqualTo(409);
+    assertThat(sendAs("PUT",book+"absent",contact("absent"),bobAuth).statusCode()).isEqualTo(404);
+    createBook(book);
+    UUID group=UUID.randomUUID();
+    jdbc.update("INSERT INTO public.sharing_groups(id,name,created_by) VALUES (?,?,?)",group,"Office-"+group,alice);
+    jdbc.update("INSERT INTO public.sharing_group_members(group_id,account_id) VALUES (?,?)",group,bob);
+    assertThat(sendAs("ACL",book,acl(group,false),aliceAuth).statusCode()).isEqualTo(200);
+    String explicit="<propfind xmlns='DAV:'><prop><owner/><group/><acl/><acl-restrictions/>"
+        +"<supported-privilege-set/><current-user-privilege-set/><inherited-acl-set/>"
+        +"<principal-collection-set/><supported-report-set/><current-user-principal/></prop></propfind>";
+    for (var path:List.of("/","/addressbooks/",home,"/principals/","/principals/"+alice+"/","/principals/"+group+"/")){
+      var reply=sendAs("PROPFIND",path,explicit,aliceAuth,"Depth","0");
+      assertThat(reply.statusCode()).isEqualTo(207);
+      assertThat(reply.body()).contains("200 OK","protected","grant-only","no-invert","expand-property",
+          "principal-property-search","principal-search-property-set","acl-principal-prop-set")
+          .doesNotContain("404 Not Found","sync-collection");
+      var document=org.busystack.dav.protocol.DavXml.parse(reply.body().getBytes(StandardCharsets.UTF_8));
+      var props=single(single(single(document,"response"),"propstat"),"prop");
+      var privileges=children(single(props,"current-user-privilege-set"),"privilege")
+          .stream().map(AddressBooksIT::privilegeName).toList();
+      if (path.equals(home)) assertThat(privileges).containsExactlyInAnyOrder("read","write","all");
+      else if (path.equals("/")||path.equals("/addressbooks/")) assertThat(privileges).containsExactlyInAnyOrder("read","all");
+      else assertThat(privileges).containsExactlyInAnyOrder("read","read-acl","all");
+      assertThat(sendAs("PROPFIND",path,"",aliceAuth,"Depth","0").body())
+          .doesNotContain("current-user-privilege-set","acl-restrictions","supported-report-set");
+      var search=sendAs("REPORT",path,"<principal-search-property-set xmlns='DAV:'/>",aliceAuth,"Depth","0");
+      assertThat(search.statusCode()).isEqualTo(200);
+      assertThat(search.body()).contains("principal-search-property","displayname","xml:lang");
+    }
+    var members="<propfind xmlns='DAV:'><prop><group-member-set/><group-membership/>"
+        +"<principal-URL/><alternate-URI-set/></prop></propfind>";
+    assertThat(sendAs("PROPFIND","/principals/"+group+"/",members,bobAuth,"Depth","0").body())
+        .contains("/principals/"+bob+"/","group-member-set","principal-URL","alternate-URI-set");
+    assertThat(sendAs("PROPFIND","/principals/"+bob+"/",members,bobAuth,"Depth","0").body())
+        .contains("/principals/"+group+"/","group-membership");
+    var aces="<acl-principal-prop-set xmlns='DAV:'><prop><displayname/></prop></acl-principal-prop-set>";
+    var result=sendAs("REPORT",book,aces,aliceAuth,"Depth","0");
+    assertThat(result.statusCode()).isEqualTo(207);
+    assertThat(result.body()).contains("Alice &amp; Calendar","Office-"+group).doesNotContain("Bob Tasks");
+    assertThat(sendAs("REPORT",book,aces.replace("<prop><displayname/></prop>",""),aliceAuth)
+        .statusCode()).isEqualTo(400);
+    assertThat(sendAs("REPORT",book,aces.replace("<prop><displayname/></prop>","<extension xmlns='urn:test'/>"),
+        aliceAuth).statusCode()).isEqualTo(207);
+    var find="<principal-property-search xmlns='DAV:'><property-search><prop><displayname/></prop>"
+        +"<match>Office-</match></property-search><prop><displayname/></prop></principal-property-search>";
+    assertThat(sendAs("REPORT",book,find,aliceAuth,"Depth","0").body()).doesNotContain("Office-"+group);
+    var apply=find.replace("</principal-property-search>","<apply-to-principal-collection-set/></principal-property-search>");
+    assertThat(sendAs("REPORT",book,apply,aliceAuth,"Depth","0").body()).contains("Office-"+group);
+    for (String broken:List.of(find.replace("<prop><displayname/></prop><match>Office-</match>",
+        "<match>Office-</match><prop><displayname/></prop>"),find.replace("<match>Office-</match>",""),
+        find.replace("<match>Office-</match>","<match>Office-</match><match/>"),
+        find.replace("<property-search>","<apply-to-principal-collection-set/><property-search>")))
+      assertThat(sendAs("REPORT","/principals/",broken,aliceAuth,"Depth","0").statusCode()).as(broken).isEqualTo(400);
+    for (var problem:java.util.Map.of(
+        acl(alice,false),"no-protected-ace-conflict",
+        acl(bob,false).replace("</ace>","<protected/></ace>"),"no-protected-ace-conflict",
+        acl(bob,false).replace("</ace>","<inherited><href>/dav/</href></inherited></ace>"),"no-inherited-ace-conflict",
+        acl(bob,false).replace("<read/>","<vendor/>"),"not-supported-privilege",
+        acl(bob,false).replace("<read/>","<write/>"),"no-ace-conflict",
+        acl(UUID.randomUUID(),false),"recognized-principal").entrySet()){
+      var denied=sendAs("ACL",book,problem.getKey(),aliceAuth);
+      assertThat(denied.statusCode()).as(problem.getKey()).isEqualTo(403);
+      assertThat(denied.body()).contains(problem.getValue());
+    }
+    assertThat(sendAs("REPORT",book,aces,aliceAuth,"Depth","0").body()).contains("Office-"+group);
+  }
+
+  @Test
+  void classThreeXmlHrefAndPropertyRulesApplyAcrossMethods() throws Exception {
+    String book=home+"revision/",item=book+"caf%C3%A9%20%2B.vcf",dest=home+"copied/";
+    String create="<?xml version='1.0' encoding='UTF-16'?><mkcol xmlns='DAV:'><set><prop><resourcetype>"
+        +"<collection/><addressbook xmlns='"+Contact.NS+"'/></resourcetype><displayname>Niño 雪</displayname>"
+        +"</prop></set></mkcol>";
+    var badText=List.of("<displayname>bad<x xmlns='urn:extension'/></displayname>",
+        "<addressbook-description xmlns='"+Contact.NS+"'>bad<x/></addressbook-description>");
+    for(String invalid:badText){
+      var malformed=create.substring(create.indexOf("<mkcol")).replace("<displayname>",invalid+"<displayname>");
+      assertThat(sendAs("MKCOL",book,malformed,aliceAuth,"Content-Type","application/xml").statusCode()).isEqualTo(400);
+      assertThat(sendAs("OPTIONS",book,"",aliceAuth).statusCode()).isEqualTo(404);
+    }
+    var make=request(book,aliceAuth).header("Content-Type","application/xml; charset=ISO-8859-1")
+        .method("MKCOL",HttpRequest.BodyPublishers.ofString(create,StandardCharsets.UTF_16));
+    assertThat(http.send(make.build(),HttpResponse.BodyHandlers.ofString()).statusCode()).isEqualTo(201);
+    assertThat(sendAs("PROPFIND",book,"",aliceAuth,"Depth","0").body()).contains("Niño 雪");
+    assertThat(sendAs("PROPFIND",book,"",aliceAuth,"Depth","infinity").body()).contains("propfind-finite-depth");
+    String slashless=book.substring(0,book.length()-1);
+    var canonical=sendAs("PROPFIND",slashless,"",aliceAuth,"Depth","0");
+    assertThat(canonical.headers().firstValue("Content-Location")).hasValue("https://calendar.example/team/dav"+book);
+    assertThat(sendAs("GET",book+"x".repeat(4100),"",aliceAuth).statusCode()).isEqualTo(414);
+    var card=contact("class-three");
+    var made=sendAs("PUT",item,card,aliceAuth,"If-None-Match","*");
+    assertThat(made.statusCode()).isEqualTo(201);
+    var tag=made.headers().firstValue("ETag").orElseThrow();
+    String update="<propertyupdate xmlns='DAV:' xmlns:t='urn:example' xml:lang='es'><set><prop>"
+        +"<displayname>Mi contacto</displayname><t:extra t:key='uno'>  uno <t:b/> dos  </t:extra>"
+        +"</prop></set></propertyupdate>";
+    for(String invalid:badText){
+      var malformed=update.replace("</prop>",invalid+"</prop>");
+      assertThat(sendAs("PROPPATCH",book,malformed,aliceAuth).statusCode()).isEqualTo(400);
+      assertThat(sendAs("PROPFIND",book,"",aliceAuth,"Depth","0").body()).contains("Niño 雪")
+          .doesNotContain("Mi contacto","urn:example");
+    }
+    var patch=request(item,aliceAuth).header("Content-Type","text/xml; charset=UTF-16BE")
+        .method("PROPPATCH",HttpRequest.BodyPublishers.ofString(update,StandardCharsets.UTF_16BE));
+    assertThat(http.send(patch.build(),HttpResponse.BodyHandlers.ofString()).body()).contains("200 OK");
+    for (String target:List.of(item,"/principals/"+alice+"/"))
+      assertThat(sendAs("PROPFIND",target,"",aliceAuth,"Depth","infinity").statusCode()).as(target).isEqualTo(207);
+    var get=sendAs("GET",item,"",aliceAuth);
+    String lastModified=get.headers().firstValue("Last-Modified").orElseThrow();
+    assertThat(lastModified).matches("[A-Z][a-z]{2}, [0-9]{2} [A-Z][a-z]{2} [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT");
+    assertThat(get.headers().firstValue("ETag")).hasValue(tag);
+    var details=sendAs("PROPFIND",item,"<propfind xmlns='DAV:'><allprop/><include><owner/><source/></include></propfind>",
+        aliceAuth,"Depth","0");
+    assertThat(details.statusCode()).isEqualTo(207);
+    assertThat(details.body()).contains("Mi contacto","xml:lang=\"es\"","urn:example","  uno "," dos  ",
+        lastModified,"getcontenttype","owner","404 Not Found");
+    var xml=org.busystack.dav.protocol.DavXml.parse(details.body().getBytes(StandardCharsets.UTF_8));
+    var props=single(children(single(xml,"response"),"propstat").getFirst(),"prop");
+    assertThat(single(props,"getcontentlength").getTextContent()).isEqualTo(Integer.toString(card.getBytes(StandardCharsets.UTF_8).length));
+    assertThat(single(props,"getcontenttype").getTextContent()).contains("text/vcard","version=4.0","charset=UTF-8");
+    var extra=(Element)props.getElementsByTagNameNS("urn:example","extra").item(0);
+    assertThat(extra.getAttributeNS("urn:example","key")).isEqualTo("uno");
+    assertThat(extra.getTextContent()).isEqualTo("  uno  dos  ");
+    String base="https://calendar.example/team/dav",relative="/team/dav";
+    String multi="<c:addressbook-multiget xmlns='DAV:' xmlns:c='"+Contact.NS+"'><prop><getetag/></prop>"
+        +"<href>"+relative+item+"</href><href>"+relative+book+"missing</href>"
+        +"<href>"+base+item+"</href><href>"+base+book+"missing</href>"
+        +"<href>https://outside.invalid/not-here</href></c:addressbook-multiget>";
+    var response=sendAs("REPORT",book,multi,aliceAuth,"Depth","0");
+    var responses=org.busystack.dav.protocol.DavXml.parse(response.body().getBytes(StandardCharsets.UTF_8));
+    assertThat(children(responses,"response")).extracting(e->single(e,"href").getTextContent())
+        .containsExactly(base+item,base+book+"missing","https://outside.invalid/not-here");
+    createBook(dest);
+    var destination=relative+dest+"new.vcf";
+    var condition="<"+relative+item+"> (["+tag+"])";
+    assertThat(sendAs("COPY",item,"",aliceAuth,"Destination",relative+dest+"x".repeat(4100))
+        .statusCode()).isEqualTo(403);
+    assertThat(sendAs("COPY",item,"<propertybehavior xmlns='DAV:'/>",aliceAuth,"Destination",destination)
+        .statusCode()).isEqualTo(415);
+    assertThat(sendAs("COPY",item,"",aliceAuth,"Destination",destination,"If",condition,"Depth","1").statusCode()).isEqualTo(201);
+    assertThat(sendAs("MOVE",dest+"new.vcf","",aliceAuth,"Destination",base+dest+"renamed.vcf","Depth","0").statusCode()).isEqualTo(201);
+    assertThat(sendAs("PROPFIND",dest+"renamed.vcf","",aliceAuth,"Depth","0").body())
+        .contains("Mi contacto","xml:lang=\"es\"","  uno "," dos  ");
+    assertThat(sendAs("GET",dest+"renamed.vcf","",aliceAuth).body()).isEqualTo(card);
+    assertThat(sendAs("GET",dest+"new.vcf","",aliceAuth).statusCode()).isEqualTo(404);
+  }
+
+  @Autowired org.busystack.dav.security.DigestCredentials digests;
+
+  private HttpResponse<String> anonymousOptions(String address) throws Exception {
+    var builder=HttpRequest.newBuilder(URI.create(address)).method("OPTIONS",HttpRequest.BodyPublishers.noBody());
+    return http.send(builder.build(),HttpResponse.BodyHandlers.ofString());
+  }
+
+  private String digestOptions(String address,org.busystack.dav.security.DigestCredentials.Issued issued)
+      throws Exception {
+    var store=org.busystack.dav.testing.TestTls.instance().keyStore();
+    var ca=java.nio.file.Path.of(URI.create(store)).resolveSibling("ca.pem");
+    var process=new ProcessBuilder("curl","-q","--digest","--request","OPTIONS","--cacert",ca.toString(),
+        "--config","-","--max-time","30","--silent","--output","/dev/null",
+        "--write-out","%{http_code} %{header_json}",address).start();
+    try(var input=process.getOutputStream()){
+      input.write(("user = \""+issued.login()+":"+issued.secret()+"\"\n").getBytes(StandardCharsets.US_ASCII));
+    }
+    var reply=new String(process.getInputStream().readAllBytes(),StandardCharsets.UTF_8);
+    assertThat(process.waitFor()).isZero();
+    return reply;
+  }
+
+  @Test void classThreeDiscoveryUsesDistinctRevocableBasicAndDigestCredentials() throws Exception {
+    var path=home+"auth/";
+    createBook(path);
+    String address="https://127.0.0.1:"+port+"/team/dav"+path;
+    var anonymous=anonymousOptions(address);
+    assertThat(anonymous.statusCode()).isEqualTo(401);
+    assertThat(anonymous.headers().allValues("WWW-Authenticate"))
+        .anyMatch(h->h.startsWith("Digest ") && h.contains("algorithm=SHA-256"))
+        .noneMatch(h->h.contains("MD5"));
+    var issued=digests.issue(alice,"test digest",Instant.now().plusSeconds(600));
+    String reply=digestOptions(address,issued);
+    assertThat(reply.substring(0,3)).isEqualTo("200");
+    var headers=tools.jackson.databind.json.JsonMapper.builder().build().readTree(reply.substring(4));
+    var basic=sendAs("OPTIONS",path,"",aliceAuth);
+    var dav=basic.headers().firstValue("DAV").orElseThrow();
+    assertThat(dav.split(",\\s*")).contains("1","3","access-control","addressbook","sync-collection");
+    assertThat(headers.get("dav").get(0).asString()).isEqualTo(dav);
+    assertThat(sendAs("OPTIONS",path,"",basic(issued.login(),issued.secret())).statusCode()).isEqualTo(401);
+    jdbc.update("UPDATE public.dav_credentials SET revoked_at=now() WHERE id=?",issued.id());
+    assertThat(digestOptions(address,issued).substring(0,3)).isEqualTo("401");
+    assertThat(sendAs("OPTIONS",path,"",aliceAuth).statusCode()).isEqualTo(200);
   }
 }

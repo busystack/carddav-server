@@ -22,7 +22,7 @@ page.on('response', response => {
 const click = name => page.getByRole('button', {name, exact: true}).click();
 const arrives = path => page.waitForURL(url => url.pathname === prefix + path);
 const submit = async (name,path) => Promise.all([arrives(path),click(name)]);
-const session = async () => (await context.cookies()).find(cookie => cookie.name === 'JSESSIONID')?.value;
+const session = async () => (await context.cookies()).find(cookie => cookie.name === '__Host-CardDAV')?.value;
 async function login(enroll,user=username,pass=password) {
   stage = enroll ? 'enrollment' : 'returning sign-in';
   await page.locator('#username').fill(user);
@@ -61,6 +61,7 @@ function dav(pair,digest=false,method='PROPFIND',path='/',content='') {
   const args=['--silent','--show-error','--config','-','--cacert','/fixture/ca.pem',
     '--max-time','30',digest?'--digest':'--basic','-X',method,
     '--write-out','\n%{http_code}',base+'/dav'+path];
+  if (method==='OPTIONS') args.push('--dump-header','-');
   if (method==='PROPFIND') args.push('-H','Depth: 0');
   if (content) args.push('--data-binary',content,'-H','Content-Type: '+(content.startsWith('<')?'application/xml':content.startsWith('BEGIN:VCARD')?'text/vcard':'application/octet-stream'));
   const result=spawnSync('curl',args,{input:'user = "'+pair.join(':')+'"\n',encoding:'utf8'});
@@ -256,6 +257,21 @@ async function resourceLifecycle(basic,digest) {
   const card='BEGIN:VCARD\r\nVERSION:4.0\r\nUID;VALUE=text:client-1\r\nFN:Renée\r\nEND:VCARD\r\n';
   const path=book+'sample.vcf';
   assert.equal(dav(basic,false,'PUT',path,card).status,201);
+  for (const target of ['/', '/principals/', '/principals/'+id+'/', '/addressbooks/', '/addressbooks/'+id+'/', book, path]) {
+    for (const useDigest of [false,true]) {
+      const options=dav(useDigest?digest:basic,useDigest,'OPTIONS',target);
+      assert.equal(options.status,200);
+      const headers=options.body.trim().split(/\r?\n\r?\n/).at(-1);
+      const values=name=>headers.split(/\r?\n/).filter(h=>h.toLowerCase().startsWith(name+':'))
+        .flatMap(h=>h.slice(h.indexOf(':')+1).split(',')).map(v=>v.trim());
+      const classes=values('dav');
+      for (const token of ['1','3','access-control','addressbook','extended-mkcol']) assert.ok(classes.includes(token));
+      assert.ok(!classes.includes('2'));
+      assert.equal(classes.includes('sync-collection'),target===book);
+      assert.equal(values('allow').includes('ACL'),target===book);
+    }
+  }
+  console.log('Verified per-resource DAV discovery with separate Basic and Digest credentials over TLS');
   const read=dav(digest,true,'GET',path);
   assert.equal(read.status,200);
   assert.ok(read.body===card);
