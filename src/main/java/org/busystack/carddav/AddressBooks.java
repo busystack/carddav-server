@@ -212,9 +212,9 @@ class AddressBooks {
 
   private Reply dispatch(HttpServletRequest r,UUID owner,List<String> path,byte[] body) {
     String method=r.getMethod();
-    if (method.equals("OPTIONS")) return new Reply(200);
     if(!path.isEmpty()&&path.getFirst().equals("principals"))return principals(r,body,owner);
     if (path.isEmpty() || path.equals(List.of("addressbooks",owner.toString()))) {
+      if(method.equals("OPTIONS"))return new Reply(200);
       if(method.equals("REPORT"))return directoryReport(r,owner,path,null,null,parse(body));
       if (!method.equals("PROPFIND")) throw new DavException(405,null);
       return properties(r,body,owner,path,null,null);
@@ -277,6 +277,7 @@ class AddressBooks {
         (Collections.list(r.getHeaders("Depth")).size()!=1 || !r.getHeader("Depth").equals("infinity")))
       throw new DavException(400,null);
     if(member && existing==null && !method.equals("PUT"))throw new DavException(404,null);
+    if(method.equals("OPTIONS"))return new Reply(200);
     if(method.equals("PROPFIND"))return properties(r,body,owner,path,book,existing);
     if(method.equals("REPORT")){
       var query=parse(body);
@@ -490,6 +491,7 @@ class AddressBooks {
   private Reply principals(HttpServletRequest req,byte[] body,UUID actor) {
     var directory=directory(actor);
     UUID id=directory.target(req.getRequestURI());
+    if(req.getMethod().equals("OPTIONS"))return new Reply(200);
     var depth=Collections.list(req.getHeaders("Depth"));
     if(req.getMethod().equals("PROPFIND")){
       if(depth.size()!=1||!Set.of("0","1").contains(depth.getFirst()))
@@ -508,7 +510,8 @@ class AddressBooks {
 
   private List<Book> visibleBooks(UUID owner) {
     return db.query("""
-            SELECT b.* FROM public.address_books b WHERE b.owner_id=? OR EXISTS
+            SELECT b.* FROM public.address_books b JOIN public.accounts o ON o.id=b.owner_id AND o.enabled
+            WHERE b.owner_id=? OR EXISTS
              (SELECT FROM public.address_effective_access a WHERE a.account_id=? AND a.book_id=b.id)
             ORDER BY b.name,b.owner_id
             """,books(owner),owner,owner);
@@ -578,7 +581,7 @@ class AddressBooks {
       describe(parent,actor,home(actor),props,null,null,false);
       return;
     }
-    var books=db.query("SELECT * FROM public.address_books WHERE owner_id=? AND name=?",
+    var books=db.query("SELECT b.* FROM public.address_books b JOIN public.accounts o ON o.id=b.owner_id AND o.enabled WHERE b.owner_id=? AND b.name=?",
         books(actor),namespace(path),path.get(2));
     if(books.isEmpty())throw new DavException(404,null);
     var book=books.getFirst();
@@ -643,7 +646,7 @@ class AddressBooks {
     Set<QName> supported=new LinkedHashSet<>(List.of(d("resourcetype"),d("displayname"),d("current-user-principal"),d("owner")));
     var dead=PropertyUpdate.decode(item!=null?item.dead():book!=null?book.dead():null);
     supported.addAll(dead.keySet());
-    if(book!=null)supported.addAll(DavAcl.PROPERTIES);
+    supported.addAll(DavAcl.PROPERTIES);
     supported.addAll(List.of(d("principal-collection-set"),d("supported-report-set")));
     if(item!=null) {
       supported.addAll(List.of(d("getetag"),d("getcontenttype"),d("getcontentlength"),d("getlastmodified")));
@@ -682,8 +685,10 @@ class AddressBooks {
       for(var key:keys){
         if(!found||names){add(props,key);continue;}
         if(DavAcl.PROPERTIES.contains(key)){
-          book.rights.properties(props,key,item!=null,url(book),new PrincipalDirectory(db,owner,
-              deployment.davRoot()+"principals/",Set.of(),ignored->Map.of()));
+          var principals=new PrincipalDirectory(db,owner,
+              deployment.davRoot()+"principals/",Set.of(),ignored->Map.of());
+          if(book==null)AddressAccess.namespaceProperties(props,key,owner,href.equals(deployment.davRoot()),principals);
+          else book.rights.properties(props,key,item!=null,url(book),principals);
           continue;
         }
         if(dead.containsKey(key)){appendCopy(props,parse(dead.get(key)));continue;}
@@ -788,6 +793,7 @@ class AddressBooks {
         add(add(truncated,d("error")),d("number-of-matches-within-limits"));
       }
     } else if(is(request,DAV,"sync-collection") && member==null){
+      SyncWindow.validate(request);
       if(!scalarText(required(request,DAV,"sync-level")).equals("1"))throw new DavException(403,d("sync-traversal-supported"));
       String token=scalarText(required(request,DAV,"sync-token"));
       sync(root,request,owner,book,token);

@@ -17,18 +17,32 @@ final class AddressAccess {
   private final DeploymentProperties deployment;
   AddressAccess(JdbcTemplate db,DeploymentProperties deployment){this.db=db;this.deployment=deployment;}
 
-  private static Privilege supported(boolean card) {
+  enum Resource { ROOT, HOME, BOOK, CARD }
+
+  private static Privilege supported(Resource resource) {
     var read=new Privilege("read","Read contacts and visible permissions",false,
         new Privilege("read-current-user-privilege-set","Read your permissions",true),
         new Privilege("read-acl","Read the visible ACL entries",true));
-    var props=new Privilege("write-properties","Update writable properties",true);
-    if(card)return new Privilege("all","All contact privileges",false,read,
-        new Privilege("write","Edit the contact",false,props,
-            new Privilege("write-content","Replace the contact",true)));
-    return new Privilege("all","All address book privileges",false,read,
-        new Privilege("write","Edit contacts and book properties",false,props,
-            new Privilege("bind","Add contacts",true),new Privilege("unbind","Remove contacts",true)),
+    if(resource==Resource.ROOT)return new Privilege("all","All discovery privileges",false,read);
+    // RFC 3744 §3.12 requires the same four aggregated privileges even when
+    // the resource type itself rules out a particular operation. In particular,
+    // bind on a card does not turn it into a collection, nor does unbind on
+    // a book permit deleting that book from the owner's home collection.
+    var write=new Privilege("write","Modify allowed content, properties and membership",false,
+        new Privilege("write-properties","Update writable properties",true),
+        new Privilege("write-content","Replace writable content",true),
+        new Privilege("bind","Add collection members",true),
+        new Privilege("unbind","Remove collection members",true));
+    if(resource!=Resource.BOOK)return new Privilege("all","All resource privileges",false,read,write);
+    return new Privilege("all","All address book privileges",false,read,write,
         new Privilege("write-acl","Manage sharing",true));
+  }
+
+  static void namespaceProperties(Element props,QName key,UUID actor,boolean root,
+      PrincipalDirectory directory) {
+    var effective=root?List.of(d("read"),d("all")):List.of(d("read"),d("write"),d("all"));
+    var ace=new DavAcl.Ace(directory.href(actor),Set.of(d("all")),true,null);
+    DavAcl.render(props,key,supported(root?Resource.ROOT:Resource.HOME),effective,List.of(ace));
   }
 
   record Grant(UUID id,boolean write,boolean applies){}
@@ -51,7 +65,7 @@ final class AddressAccess {
       entries.add(new DavAcl.Ace(directory.href(owner),Set.of(d("all")),true,null));
       for(var grant:grants)entries.add(new DavAcl.Ace(directory.href(grant.id),
           grant.write?Set.of(d("read"),d("write")):Set.of(d("read")),false,card?book:null));
-      DavAcl.render(props,key,supported(card),privileges,entries);
+      DavAcl.render(props,key,supported(card?Resource.CARD:Resource.BOOK),privileges,entries);
     }
   }
 
@@ -71,7 +85,7 @@ final class AddressAccess {
   Set<UUID> visible(UUID actor) {
     var ids=db.queryForList("""
         SELECT b.owner_id FROM public.address_books b JOIN public.address_effective_access a
-          ON a.book_id=b.id WHERE a.account_id=?
+          ON a.book_id=b.id JOIN public.accounts o ON o.id=b.owner_id AND o.enabled WHERE a.account_id=?
         UNION SELECT g.principal_id FROM public.address_grants g
           JOIN public.address_books b ON b.id=g.book_id WHERE b.owner_id=? LIMIT 10001
         """,UUID.class,actor,actor);
@@ -80,11 +94,11 @@ final class AddressAccess {
   }
 
   void replace(UUID owner,UUID book,Element acl,PrincipalDirectory directory) {
-    var entries=DavAcl.parseGrants(acl,owner,supported(false),
+    var entries=DavAcl.parseGrants(acl,owner,supported(Resource.BOOK),
         href->directory.grantTarget(href,deployment.publicBaseUrl()));
     for(var value:entries.values())
       if(!value.contains(d("read"))||!Set.of(d("read"),d("write")).containsAll(value))
-        throw new DavException(403,d("not-supported-privilege"));
+        throw new DavException(403,d("no-ace-conflict"));
     var expected=entries.entrySet().stream().map(e->new Grant(e.getKey(),e.getValue().contains(d("write")),false)).toList();
     var stored=rights(owner,book,owner).grants.stream().map(g->new Grant(g.id,g.write,false)).toList();
     if(expected.equals(stored))return;

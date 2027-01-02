@@ -295,7 +295,7 @@ class AddressBooksIT {
     assertThat(sendAs("GET",file,"",aliceAuth).body()).contains("Changed");
     assertThat(sendAs("DELETE",book,"",bobAuth).statusCode()).isEqualTo(403);
     var first="<sync-collection xmlns='DAV:'><sync-token></sync-token><sync-level>1</sync-level>"
-        +"<limit><nresults>1</nresults></limit></sync-collection>";
+        +"<limit><nresults>1</nresults></limit><prop><getetag/></prop></sync-collection>";
     var cursor=token(sendAs("REPORT",book,first,bobAuth).body());
     var continuation=first.replace("</sync-token>",cursor+"</sync-token>");
     jdbc.update("DELETE FROM public.sharing_group_members WHERE group_id=?",group);
@@ -851,6 +851,207 @@ class AddressBooksIT {
           .doesNotContain("424 Failed Dependency","201 Created","204 No Content");
       assertThat(sendAs("GET",source+"bad","",aliceAuth).body()).isEqualTo(malformed);
       assertThat(sendAs("GET",target+"keep","",aliceAuth).body()).isEqualTo(contact("keep"));
+    }
+  }
+
+  private static List<Element> children(Element p, String name) {
+    List<Element> direct=new java.util.ArrayList<>();
+    for(var n=p.getFirstChild();n!=null;n=n.getNextSibling())
+      if(n instanceof Element e && "DAV:".equals(e.getNamespaceURI()) && e.getLocalName().equals(name))
+        direct.add(e);
+    return direct;
+  }
+
+  private static Element single(Element p, String name){
+    var matches=children(p,name);
+    assertThat(matches).as(name).hasSize(1);
+    return matches.getFirst();
+  }
+
+  private static String privilegeName(Element p) {
+    var first=p.getFirstChild();
+    assertThat(first.getNamespaceURI()).isEqualTo("DAV:");
+    assertThat(first.getNextSibling()).isNull();
+    return first.getLocalName();
+  }
+
+  // Independent wire model for RFC 3744 §§3.1–3.12, 5.3–5.6. No production privilege table is reused.
+  private void checkRights(String path,String auth,boolean owner,boolean writable,boolean collection)
+      throws Exception {
+    var request="<propfind xmlns='DAV:'><prop><owner/><group/><supported-privilege-set/>"
+        +"<current-user-privilege-set/><acl/><acl-restrictions/><inherited-acl-set/>"
+        +"<principal-collection-set/></prop></propfind>";
+    var reply=sendAs("PROPFIND",path,request,auth,"Depth","0");
+    assertThat(reply.statusCode()).isEqualTo(207);
+    var doc=javax.xml.parsers.DocumentBuilderFactory.newNSInstance().newDocumentBuilder()
+        .parse(new java.io.ByteArrayInputStream(reply.body().getBytes(StandardCharsets.UTF_8)));
+    var stat=single(single(doc.getDocumentElement(),"response"),"propstat");
+    assertThat(single(stat,"status").getTextContent()).contains("200 OK");
+    var props=single(stat,"prop");
+    var root=single(single(props,"supported-privilege-set"),"supported-privilege");
+    var tree=new java.util.LinkedHashMap<String,java.util.Set<String>>();
+    var abstracts=new java.util.HashSet<String>();
+    var queue=new java.util.ArrayDeque<Element>();
+    queue.add(root);
+    while(!queue.isEmpty()) {
+      var node=queue.remove();
+      String name=privilegeName(single(node,"privilege"));
+      assertThat(single(node,"description").getAttributeNS(javax.xml.XMLConstants.XML_NS_URI,"lang"))
+          .isNotBlank();
+      var keys=new java.util.LinkedHashSet<String>();
+      for (var child:children(node,"supported-privilege")) {
+        assertThat(keys.add(privilegeName(single(child,"privilege")))).isTrue();
+        queue.add(child);
+      }
+      assertThat(tree.put(name,keys)).as("a unique acyclic tree").isNull();
+      if(!children(node,"abstract").isEmpty())abstracts.add(name);
+    }
+    var rootNames=collection?List.of("read","write","write-acl"):List.of("read","write");
+    assertThat(tree.get("all")).containsExactlyInAnyOrderElementsOf(rootNames);
+    assertThat(tree.get("read")).containsExactlyInAnyOrder("read-current-user-privilege-set","read-acl");
+    assertThat(tree.get("write")).containsExactlyInAnyOrder("write-content","write-properties","bind","unbind");
+    assertThat(tree).hasSize(rootNames.size()+7);
+    var concrete=new java.util.HashSet<>(tree.keySet());
+    concrete.removeAll(abstracts);
+    assertThat(concrete).containsExactlyInAnyOrder("all","read","write");
+    var effective=children(single(props,"current-user-privilege-set"),"privilege").stream()
+        .map(AddressBooksIT::privilegeName).toList();
+    assertThat(effective).containsExactlyInAnyOrderElementsOf(owner?List.of("all","read","write"):
+        writable?List.of("read","write"):List.of("read"));
+    assertThat(single(single(props,"owner"),"href").getTextContent()).endsWith("/principals/"+alice+"/");
+    assertThat(single(props,"group").getTextContent()).isEmpty();
+    var restrictions=single(props,"acl-restrictions");
+    single(restrictions,"no-invert");
+    single(restrictions,"grant-only");
+    assertThat(single(single(props,"principal-collection-set"),"href").getTextContent()).endsWith("/principals/");
+    var entries=children(single(props,"acl"),"ace");
+    assertThat(entries).hasSize(2);
+    single(entries.getFirst(),"protected");
+    for (var ace:entries) {
+      var granted=children(single(ace,"grant"),"privilege").stream().map(AddressBooksIT::privilegeName).toList();
+      assertThat(granted).isNotEmpty().isSubsetOf(concrete);
+    }
+    var sources=children(single(props,"inherited-acl-set"),"href");
+    if(collection)assertThat(sources).isEmpty();
+    else {
+      String href=single(single(entries.getLast(),"inherited"),"href").getTextContent();
+      assertThat(href).endsWith(path.substring(0,path.lastIndexOf('/')+1));
+      assertThat(sources).extracting(Element::getTextContent).containsExactly(href);
+    }
+  }
+
+  private static String acl(UUID target,boolean write){
+    return "<acl xmlns='DAV:'><ace><principal><href>/team/dav/principals/"+target
+        +"/</href></principal><grant><privilege><read/></privilege>"
+        +(write?"<privilege><write/></privilege>":"")+"</grant></ace></acl>";
+  }
+
+  @Test
+  void writeAggregateMatchesConcreteOperationsForOwnersAndRecipients() throws Exception {
+    var book=home+"model/";
+    var file=book+"a.vcf";
+    createBook(book);
+    var content=contact("one");
+    assertThat(sendAs("PUT",file,content,aliceAuth).statusCode()).isEqualTo(201);
+    var adminName="admin"+UUID.randomUUID().toString().substring(0,8);
+    UUID admin=accounts.provision(adminName,"Admin","a distinct personal password",true);
+    var adminAuth=basic(adminName,accounts.issueDavCredential(admin,"client",Instant.now().plusSeconds(600)).secret());
+    for(String actor:List.of(adminAuth,bobAuth)){
+      for(String path:List.of(book,file)){
+        assertThat(sendAs("GET",path,"",actor).statusCode()).isEqualTo(404);
+        assertThat(sendAs("PROPFIND",path,"",actor,"Depth","0").statusCode()).isEqualTo(404);
+      }
+    }
+    assertThat(sendAs("ACL",book,acl(bob,false),aliceAuth).statusCode()).isEqualTo(200);
+    for(String path:List.of(book,file)){
+      checkRights(path,aliceAuth,true,true,path.equals(book));
+      checkRights(path,bobAuth,false,false,path.equals(book));
+    }
+    var patch="<propertyupdate xmlns='DAV:'><set><prop><note xmlns='urn:note'>1</note></prop></set></propertyupdate>";
+    for(String path:List.of(book,file))
+      assertThat(sendAs("PROPPATCH",path,patch,bobAuth).body()).contains("need-privileges");
+    assertThat(sendAs("PUT",file,content,bobAuth).statusCode()).isEqualTo(403);
+    assertThat(sendAs("PUT",book+"other",contact("two"),bobAuth).statusCode()).isEqualTo(403);
+    assertThat(sendAs("DELETE",file,"",bobAuth).statusCode()).isEqualTo(403);
+    for (String p:List.of("write-content","write-properties","bind","unbind","write-acl","read-acl",
+        "read-current-user-privilege-set")){
+      var result=sendAs("ACL",book,acl(bob,true).replace("<write/>","<"+p+"/>"),aliceAuth);
+      assertThat(result.statusCode()).isEqualTo(403);
+      assertThat(result.body()).contains("no-abstract");
+    }
+    assertThat(sendAs("PUT",file,content,bobAuth).statusCode()).isEqualTo(403);
+    var group=UUID.randomUUID();
+    jdbc.update("INSERT INTO public.sharing_groups(id,name,created_by) VALUES (?,?,?)",group,"Group-"+group,alice);
+    jdbc.update("INSERT INTO public.sharing_group_members(group_id,account_id) VALUES (?,?)",group,bob);
+    assertThat(sendAs("ACL",book,acl(group,true),aliceAuth).statusCode()).isEqualTo(200);
+    for(String path:List.of(book,file)){
+      checkRights(path,bobAuth,false,true,path.equals(book));
+      assertThat(sendAs("PROPPATCH",path,patch,bobAuth).body()).contains("200 OK");
+    }
+    assertThat(sendAs("PUT",file,content.replace("Test","Edited"),bobAuth).statusCode()).isEqualTo(204);
+    assertThat(sendAs("PUT",book+"other",contact("two"),bobAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("DELETE",book+"other","",bobAuth).statusCode()).isEqualTo(204);
+    assertThat(sendAs("ACL",book,acl(bob,true),bobAuth).statusCode()).isEqualTo(403);
+    assertThat(sendAs("DELETE",book,"",bobAuth).statusCode()).isEqualTo(403);
+    assertThat(sendAs("GET",file,"",adminAuth).statusCode()).isEqualTo(404);
+    assertThat(sendAs("GET",file,"",aliceAuth).body()).contains("FN:Edited");
+  }
+
+  @Test
+  void hiddenResourcesStayHiddenInOptionsHomeAndExpansion() throws Exception {
+    var book=home+"private/";
+    createBook(book);
+    assertThat(sendAs("PUT",book+"a",contact("one"),aliceAuth).statusCode()).isEqualTo(201);
+    var bobBook="/addressbooks/"+bob+"/links/";
+    String make="<mkcol xmlns='DAV:'><set><prop><resourcetype><collection/>"
+        +"<addressbook xmlns='urn:ietf:params:xml:ns:carddav'/></resourcetype></prop></set></mkcol>";
+    assertThat(sendAs("MKCOL",bobBook,make,bobAuth,"Content-Type","application/xml").statusCode()).isEqualTo(201);
+    String patch="<propertyupdate xmlns='DAV:'><set><prop><p:link xmlns:p='urn:ref'><href>/team/dav"
+        +book+"a</href></p:link></prop></set></propertyupdate>";
+    assertThat(sendAs("PROPPATCH",bobBook,patch,bobAuth).body()).contains("200 OK");
+    String expand="<expand-property xmlns='DAV:'><property name='link' namespace='urn:ref'>"
+        +"<property name='getetag'/></property></expand-property>";
+    for(String path:List.of(book,book+"a","/principals/"+alice+"/",home)){
+      assertThat(sendAs("OPTIONS",path,"",bobAuth).statusCode()).as(path).isEqualTo(404);
+    }
+    assertThat(sendAs("ACL",book,acl(bob,false),aliceAuth).statusCode()).isEqualTo(200);
+    assertThat(sendAs("REPORT",bobBook,expand,bobAuth).body()).contains("getetag");
+    String listing="<propfind xmlns='DAV:'><prop><resourcetype/></prop></propfind>";
+    assertThat(sendAs("PROPFIND","/addressbooks/"+bob+"/",listing,bobAuth,"Depth","1").body()).contains(book);
+    jdbc.update("UPDATE public.accounts SET enabled=false WHERE id=?",alice);
+    assertThat(sendAs("OPTIONS",book,"",bobAuth).statusCode()).isEqualTo(404);
+    assertThat(sendAs("GET",book+"a","",bobAuth).statusCode()).isEqualTo(404);
+    assertThat(sendAs("PROPFIND","/addressbooks/"+bob+"/",listing,bobAuth,"Depth","1").body()).doesNotContain(book);
+    assertThat(sendAs("REPORT",bobBook,expand,bobAuth).body()).contains("404 Not Found").doesNotContain("getetag");
+  }
+
+  @Test
+  void disablingAnyParticipantOrRecoveryInvalidatesCursorsAndCompletedTokens() throws Exception {
+    var book=home+"tokens/";
+    createBook(book);
+    for(String path:List.of("a","b"))
+      assertThat(sendAs("PUT",book+path,contact(path),aliceAuth).statusCode()).isEqualTo(201);
+    assertThat(sendAs("ACL",book,acl(bob,false),aliceAuth).statusCode()).isEqualTo(200);
+    for(String transition:List.of("reader","owner","recovery")){
+      String first=token(page(book,""));
+      String last=token(page(book,first));
+      assertThat(page(book,last)).doesNotContain("404 Not Found","507 Insufficient");
+      if(transition.equals("recovery")){
+        jdbc.update("UPDATE public.system_state SET recovery_epoch=gen_random_uuid()");
+      }else{
+        UUID id=transition.equals("reader")?bob:alice;
+        jdbc.update("UPDATE public.accounts SET enabled=false WHERE id=?",id);
+        assertThat(sendAs("GET",book+"a","",bobAuth).statusCode()).isEqualTo(id.equals(bob)?401:404);
+        jdbc.update("UPDATE public.accounts SET enabled=true WHERE id=?",id);
+      }
+      for(String stale:List.of(first,last)){
+        var report="<sync-collection xmlns='DAV:'><sync-token>"+stale+"</sync-token>"
+            +"<sync-level>1</sync-level><prop><getetag/></prop></sync-collection>";
+        var reply=sendAs("REPORT",book,report,aliceAuth,"Depth","0");
+        assertThat(reply.statusCode()).as(transition).isEqualTo(403);
+        assertThat(reply.body()).contains("valid-sync-token").doesNotContain("getetag");
+      }
+      assertThat(sendAs("GET",book+"a","",aliceAuth).body()).isEqualTo(contact("a"));
     }
   }
 }
