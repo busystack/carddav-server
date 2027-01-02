@@ -372,6 +372,12 @@ class AddressBooksIT {
         aliceAuth,"Depth","0").body()).contains("extended.vcf");
     assertThat(sendAs("REPORT",member,query.replace("<C:text-match>a","<C:text-match collation='i;*'>a"),
         aliceAuth,"Depth","0").body()).contains("supported-collation");
+    for (String collation:List.of("","ı;ascii-casemap")) {
+      var invalid=sendAs("REPORT",member,query.replace("<C:text-match>a","<C:text-match collation='"+collation+"'>a"),
+          aliceAuth,"Depth","0");
+      assertThat(invalid.statusCode()).isEqualTo(403);
+      assertThat(invalid.body()).contains("supported-collation");
+    }
     assertThat(sendAs("REPORT",book,query,aliceAuth,"Depth","0").body()).doesNotContain("extended.vcf");
     assertThat(sendAs("REPORT",book,query,aliceAuth).statusCode()).isEqualTo(400);
     String multi="<C:addressbook-multiget"+ns+props+"<D:href>/team/dav"+member+"</D:href>"

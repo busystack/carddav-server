@@ -40,6 +40,10 @@ record Contact(String uid, String version, List<Field> fields,
   }
 
   // RFC 6352 §§10.4.2, 10.5.1. A bare name includes every group.
+  static boolean validName(String key) {
+    return key.matches("(?:[a-zA-Z0-9-]+\\.)?[a-zA-Z0-9-]+");
+  }
+
   static boolean matchesName(String selector, String key) {
     return selector.equalsIgnoreCase(selector.indexOf('.') < 0
         ? key.substring(key.lastIndexOf('.') + 1) : key);
@@ -74,7 +78,7 @@ record Contact(String uid, String version, List<Field> fields,
         String raw = line.substring(0,colon);
         String key = raw.split(";",2)[0];
         String name = key.substring(key.lastIndexOf('.')+1).toUpperCase(Locale.ROOT);
-        if (name.equals("BEGIN") || name.equals("END") || !key.matches("(?:[a-zA-Z0-9-]+\\.)?[a-zA-Z0-9-]+")) throw invalid();
+        if (name.equals("BEGIN") || name.equals("END") || !validName(key)) throw invalid();
         fields.add(new Field(name, raw, line.substring(colon+1)));
         if (fields.size()>4096) throw new DavException(403, card("max-resource-size"));
       }
@@ -120,10 +124,13 @@ record Contact(String uid, String version, List<Field> fields,
 
   // RFC 5051 §2 applies simple titlecase then compatibility decomposition per codepoint.
   static String collate(String input, String collation) {
+    // RFC 4790 §3.1 identifiers are US-ASCII. Unicode case folding would
+    // otherwise let a dotless i stand in for a registered initial letter.
+    if (!collation.chars().allMatch(c -> c<128)) throw new DavException(403,card("supported-collation"));
     var result = new StringBuilder();
     if ("i;ascii-casemap".equalsIgnoreCase(collation)) {
       input.codePoints().forEach(cp -> result.appendCodePoint(cp>='a' && cp<='z'?cp-32:cp));
-    } else if (collation.isEmpty() || "default".equalsIgnoreCase(collation)
+    } else if ("default".equalsIgnoreCase(collation)
         || "i;unicode-casemap".equalsIgnoreCase(collation)) {
       input.codePoints().forEach(cp -> result.append(Normalizer.normalize(
           Character.toString(Character.toTitleCase(cp)), Normalizer.Form.NFKD)));

@@ -133,7 +133,10 @@ XML parser. A nested v3 AGENT uses a separate card parse with an optional
 nested UID and a maximum of eight nesting levels. Because ez-vcard can use a raw
 property after issuing a warning, `VCardValues` validates wire types independently
 on admission. Its `types` table gives the default followed by permitted alternatives.
-The Java model is never serialized over authoritative data. Each projected
+The Java model is never serialized over authoritative data. BCP 47 checks
+cover syntax, reserved extended-language positions, grandfathered forms
+and duplicate variants or singleton keys. They preserve the original
+spelling without requiring a particular dated subtag registry. Each projected
 cross-version request converts the whole object first. A 415 member failure has
 its own href and error. It does not discard results for other contacts.
 
@@ -235,7 +238,7 @@ Section numbers refer to [RFC 6352](https://datatracker.ietf.org/doc/html/rfc635
 | §§6.3.2.1–3 | VCardRules checks the media version. AddressBooks enforces size, one card, UID uniqueness and replacement restrictions. On a successful untransformed PUT the validator describes the whole resource. A converted GET has a separate strong validator and Vary Accept. | isolatedBooksPreserveOriginalVcardsAndRejectUidConflicts, mediaParametersAndCardinalityAreCheckedBeforeUpdatingTheVersion, negotiatedRepresentationsAndOrderedPropertyChangesPreserveTheSource |
 | §§7.1.1–2, 9.3–4 | PrincipalDirectory exposes the current account's fixed addressbook-home-set on request and restricts search to visible principals. Accounts do not imply a contact. An unassigned principal-address is absent. | expandsOnlyAuthorizedHrefsAndRestrictsPrincipalSearch, passkeys.mjs |
 | §§8.1–2, 8.6–7, 10.3–4 | Query and multiget are on books and members. Ordinary collections route principal and expansion reports. ContactQuery accepts address-data as a selector within DAV:prop. PROPFIND and propname never enumerate it. The response escapes XML character data. | reportDiscoveryPreconditionsAndLimitedQueriesOnBooksAndMembers, groupedFiltersProjectionAndExtendedVcardFieldsKeepTheWholeObjectValidator |
-| §§8.3, 8.5, 10.5 | Both resources advertise two collations. Contact.collate accepts the special default identifier. An unsupported identifier, including a wildcard, gives supported-collation. Unknown property names still participate in filters. | groupedFiltersProjectionAndExtendedVcardFieldsKeepTheWholeObjectValidator, reportDiscoveryPreconditionsAndLimitedQueriesOnBooksAndMembers |
+| §§8.3, 8.5, 10.5 | Both resources advertise two collations. Contact.collate accepts the special default identifier. An omitted identifier or default selects Unicode. Explicit empty, wildcard, non-ASCII or unknown identifiers give supported-collation. Unknown property names still participate in filters. | groupedFiltersProjectionAndExtendedVcardFieldsKeepTheWholeObjectValidator, reportDiscoveryPreconditionsAndLimitedQueriesOnBooksAndMembers |
 | §§8.6.1, 8.7 | On truncation the extra 507 response does not consume a requested match. Multiget isolates missing and out-of-scope members from successful siblings and never dereferences their URLs. | reportDiscoveryPreconditionsAndLimitedQueriesOnBooksAndMembers, groupedFiltersProjectionAndExtendedVcardFieldsKeepTheWholeObjectValidator, failedConversionsStayLocalToOneResponseAndKeepTheSourceIntact |
 | §§11, 13 and [RFC 6764 §6](https://datatracker.ietf.org/doc/html/rfc6764#section-6) | Direct root and proxy checks require the exact 308 CardDAV discovery URL. DNS records are operator-managed. The automated fixture does not exercise public DNS. | scripts/verify-browser.sh root and proxy |
 

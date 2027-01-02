@@ -31,7 +31,7 @@ final class ContactQuery {
     for (var item : selectors) {
       if (!commands(item).isEmpty() || !scalarText(item).isBlank()) throw new DavException(400, null);
       if (is(item, NS, "allprop") && selectors.size() == 1) continue;
-      if (!is(item, NS, "prop") || item.getAttribute("name").isBlank()
+      if (!is(item, NS, "prop") || !Contact.validName(item.getAttribute("name"))
           || item.hasAttribute("novalue") && !Set.of("yes", "no").contains(item.getAttribute("novalue")))
         throw new DavException(400, null);
     }
@@ -134,7 +134,7 @@ final class ContactQuery {
     if (!scalarText(filter).isBlank()) throw invalid();
     combine(filter,List.of());
     for(var prop:commands(filter)){
-      if(!is(prop,NS,"prop-filter")||prop.getAttribute("name").isBlank())throw invalid();
+      if(!is(prop,NS,"prop-filter")||!Contact.validName(prop.getAttribute("name")))throw invalid();
       if (!scalarText(prop).isBlank()) throw invalid();
       combine(prop,List.of());
       for(var item:commands(prop)){
@@ -142,7 +142,7 @@ final class ContactQuery {
         else if(is(item,NS,"is-not-defined")){
           if(commands(prop).size()!=1||!commands(item).isEmpty()||!scalarText(item).isBlank())throw invalid();
         }else if(is(item,NS,"param-filter")){
-          if(item.getAttribute("name").isBlank()||commands(item).size()>1||!scalarText(item).isBlank())throw invalid();
+          if(!item.getAttribute("name").matches("[a-zA-Z0-9-]+")||commands(item).size()>1||!scalarText(item).isBlank())throw invalid();
           for(var parameter:commands(item)){
             if(is(parameter,NS,"text-match"))textMatch(parameter,List.of(""));
             else if(!is(parameter,NS,"is-not-defined")||!commands(parameter).isEmpty()||!scalarText(parameter).isBlank())throw invalid();
@@ -181,9 +181,14 @@ final class ContactQuery {
     return combine(property,values);
   }
 
+  // RFC 6352 §§8.3, 10.5. Apply an attribute default only when absent.
+  private static String option(Element node,String name,String fallback) {
+    return node.hasAttribute(name) ? node.getAttribute(name) : fallback;
+  }
+
   private static boolean combine(Element node,List<Boolean> values) {
-    return switch(node.getAttribute("test")){
-      case "","anyof" -> values.isEmpty()||values.contains(true);
+    return switch(option(node,"test","anyof")){
+      case "anyof" -> values.isEmpty()||values.contains(true);
       case "allof" -> !values.contains(false);
       default -> throw invalid();
     };
@@ -191,17 +196,17 @@ final class ContactQuery {
 
   private static boolean textMatch(Element op,List<String> values) {
     if (!commands(op).isEmpty()) throw invalid();
-    String collation=op.getAttribute("collation");
+    String collation=option(op,"collation","default");
     String value=Contact.collate(scalarText(op),collation);
-    boolean matches=values.stream().map(raw->Contact.collate(raw,collation)).anyMatch(target->switch(op.getAttribute("match-type")){
-      case "","contains" -> target.contains(value);
+    boolean matches=values.stream().map(raw->Contact.collate(raw,collation)).anyMatch(target->switch(option(op,"match-type","contains")){
+      case "contains" -> target.contains(value);
       case "equals" -> target.equals(value);
       case "starts-with" -> target.startsWith(value);
       case "ends-with" -> target.endsWith(value);
       default -> throw invalid();
     });
-    return switch(op.getAttribute("negate-condition")){
-      case "","no" -> matches;
+    return switch(option(op,"negate-condition","no")){
+      case "no" -> matches;
       case "yes" -> !matches;
       default -> throw invalid();
     };

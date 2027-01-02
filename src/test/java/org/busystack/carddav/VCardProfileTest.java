@@ -152,13 +152,14 @@ class VCardProfileTest {
   }
 
   @Test void explicitLanguagesAndAlternativesRespectOpaqueIdentity() {
-    for (String tag:List.of("zh-Hant-TW","de-CH-1901","sl-rozaj-biske-1994","x-private-private",
-        "en-a-foo-b-foo-x-a-a","i-klingon","en-GB-oed")) {
+    for (String tag:List.of("zh-Hant-TW","zh-cmn-Hans-CN","zh-min-nan","de-CH-1901","sl-rozaj-biske-1994","x-private-private",
+        "en-a-foo-b-foo-x-a-a","en-2-abc","en-u-us-7-abc","en-2-repeat-repeat",
+        "en-2-repeat-a-repeat","i-klingon","en-GB-oed")) {
       valid("4.0","LANG:"+tag);
       valid("3.0","NOTE;LANGUAGE="+tag+":One");
     }
-    for (String tag:List.of("de-1996-1996","sl-rozaj-ROZAJ","en-u-currency-U-other",
-        "en-A-foo-a-bar","en--GB","en-","a","x-")) {
+    for (String tag:List.of("zh-cmn-yue","abcd-cmn","de-1996-1996","sl-rozaj-ROZAJ","en-u-currency-U-other",
+        "en-A-foo-a-bar","en-7-twice-7-again","en-2","en--GB","en-","a","x-")) {
       bad(source("4.0","LANG:"+tag));
       bad(source("4.0","NOTE;LANGUAGE="+tag+":One"));
     }
@@ -272,6 +273,45 @@ class VCardProfileTest {
         "NOTE;X-PARAM=one^ntwo:Hi","NOTE;X-PARAM=one^'two:Hi"))
       assertThatThrownBy(()->ContactQuery.convert(source("4.0",extra),"3.0"))
           .isInstanceOfSatisfying(DavException.class,e->assertThat(e.status()).isEqualTo(415));
+  }
+
+  @Test void explicitEmptyOptionsAndNonAsciiIdentifiersCannotAdoptQueryDefaults() {
+    var contact=valid("4.0","item.EMAIL;TYPE=work:user@Éxample.org");
+    String xml="<filter xmlns='"+Contact.NS+"'><prop-filter name='item.EMAIL'>"
+        +"<text-match>éxample</text-match></prop-filter></filter>";
+    for (var attributes:List.of(""," collation='default'"," collation='i;unicode-casemap'")) {
+      var filter=DavXml.parse(xml.replace("text-match>é","text-match"+attributes+">é").getBytes(UTF_8));
+      ContactQuery.validate(filter);
+      assertThat(ContactQuery.matches(filter,contact)).isTrue();
+    }
+    var carets=Map.of("^^n","^n","^^^n","^\n","^'","\"","^x","^x","^N","^N","^","^","^^^^","^^");
+    for (var pair:carets.entrySet()) {
+      String raw="NOTE;X-TEST="+pair.getKey();
+      assertThat(VCardRules.parameters(raw,true).get("X-TEST")).containsExactly(pair.getValue());
+      assertThat(VCardRules.parameters(raw,false).get("X-TEST")).containsExactly(pair.getKey());
+    }
+    for (var id:List.of(""," ","*","**","i;octet","ı;ascii-casemap","i;unıcode-casemap",
+        "i;aſcii-casemap","i;"+"x".repeat(253))) {
+      var filter=DavXml.parse(xml.replace("text-match>é","text-match collation='"+id+"'>é").getBytes(UTF_8));
+      assertThatThrownBy(()->ContactQuery.validate(filter)).isInstanceOfSatisfying(DavException.class,e->{
+        assertThat(e.status()).isEqualTo(403);
+        assertThat(e.condition()).isEqualTo(Contact.card("supported-collation"));
+      });
+    }
+    for (var invalid:List.of(xml.replace("filter xmlns","filter test='' xmlns"),
+        xml.replace("prop-filter name","prop-filter test='' name"),
+        xml.replace("text-match>é","text-match match-type=''>é"),
+        xml.replace("text-match>é","text-match negate-condition=''>é"),
+        xml.replace("item.EMAIL","item.EMAıL"),xml.replace("item.EMAIL","item.a.EMAIL"),
+        xml.replace("</prop-filter>","<param-filter name='TYPE.'></param-filter></prop-filter>"))) {
+      var filter=DavXml.parse(invalid.getBytes(UTF_8));
+      assertThatThrownBy(()->ContactQuery.validate(filter)).isInstanceOfSatisfying(
+          DavException.class,e->assertThat(e.condition()).isEqualTo(Contact.card("supported-filter")));
+    }
+    var invalid=DavXml.parse(("<address-data xmlns='"+Contact.NS
+        +"'><prop name='EMAıL'/></address-data>").getBytes(UTF_8));
+    assertThatThrownBy(()->ContactQuery.version(invalid)).isInstanceOfSatisfying(
+        DavException.class,e->assertThat(e.status()).isEqualTo(400));
   }
 
   @Test void collationAndNegationForEveryMatchOperation() {

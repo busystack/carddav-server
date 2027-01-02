@@ -213,13 +213,19 @@ final class VCardValues {
   }
 
   private static void language(String value) {
-    try { new Locale.Builder().setLanguageTag(value); }
+    // The JDK recognizes letter extension keys but rejects the digits
+    // allowed by RFC 5646 §2.1. Substitute solely for its syntax pass.
+    try { new Locale.Builder().setLanguageTag(value.replaceAll("-[0-9](?=-)","-a")); }
     catch (IllformedLocaleException malformed) { throw invalid(); }
     // RFC 5646 §§2.2.5–2.2.6. The Java builder can normalize away a duplicate
     // extension singleton. Only compare variants and singleton keys, never
     // free-form private-use subtags or values inside an extension.
     String[] parts=value.toLowerCase(Locale.ROOT).split("-");
     if (parts[0].equals("x") || parts[0].equals("i")) return;
+    // RFC 5646 §2.2.2 reserves second and third extlang slots permanently.
+    // The complete grandfathered tag zh-min-nan belongs to its own production.
+    if (parts.length>1 && parts[1].matches("[a-z]{3}") && !value.equalsIgnoreCase("zh-min-nan")
+        && (parts[0].length()>3 || parts.length>2 && parts[2].matches("[a-z]{3}"))) throw invalid();
     Set<String> seen=new HashSet<>();
     boolean extension=false;
     for (int i=1;i<parts.length;i++) {
