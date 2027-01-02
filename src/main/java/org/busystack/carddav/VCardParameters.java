@@ -88,6 +88,8 @@ final class VCardParameters {
   static final class Relationships {
     private record Alternative(String name,String id) {}
     private record Phonetic(Alternative key,Set<Integer> positions) {}
+    private int contactCount;
+    private boolean contactMethod,contactPreference;
     private final Set<String> genders=new HashSet<>();
     private final Set<Alternative> propertyIds=new HashSet<>();
     private final Map<Alternative,List<Set<Integer>>> originals=new HashMap<>();
@@ -96,6 +98,14 @@ final class VCardParameters {
 
     void record(Contact.Field field,Map<String,List<String>> params) {
       var name=field.name();
+      if (name.equals("CONTACT-URI")) {
+        // RFC 8605 §2.1 permits extra schemes alongside at least one
+        // mail or web contact. Compare schemes case-insensitively.
+        contactCount++;
+        contactPreference |= params.containsKey("PREF");
+        String scheme=field.value().split(":",2)[0].toLowerCase(Locale.ROOT);
+        contactMethod |= Set.of("mailto","http","https").contains(scheme);
+      }
       var language=params.getOrDefault("LANGUAGE",List.of("")).getFirst().toLowerCase(Locale.ROOT);
       if (name.equals("GRAMGENDER") && !genders.add(language)) throw invalid();
       if (params.containsKey("PROP-ID") && !propertyIds.add(new Alternative(name,params.get("PROP-ID").getFirst())))
@@ -112,6 +122,7 @@ final class VCardParameters {
     }
 
     void verify() {
+      if (contactCount>0 && !contactMethod || contactCount>1 && !contactPreference) throw invalid();
       for (var p:phonetics)
         if (originals.getOrDefault(p.key(),List.of()).stream().noneMatch(o -> o.containsAll(p.positions())))
           throw invalid();

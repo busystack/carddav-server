@@ -229,4 +229,52 @@ class VCardProfileTest {
           .isInstanceOfSatisfying(DavException.class,e->assertThat(e.status()).isEqualTo(400));
     }
   }
+
+  // IANA vCard Elements catalogue, 2026-01-13. Independent wire examples,
+  // including the registered parameter values outside the original RFC.
+  @Test void registeredValuesAndCrossPropertyConstraints() {
+    for (String kind:List.of("individual","group","org","location","application","device"))
+      valid("4.0","KIND:"+kind);
+    for (String gender:List.of("animate","common","feminine","inanimate","masculine","neuter"))
+      valid("4.0","GRAMGENDER:"+gender);
+    for (String token:List.of("text","voice","fax","cell","video","pager","textphone","main-number")){
+      valid("4.0","TEL;TYPE=work,"+token+";VALUE=uri:tel:+12025550123");
+      bad(source("4.0","EMAIL;TYPE="+token+":a@example.org"));
+    }
+    for (String token:List.of("contact","acquaintance","friend","met","co-worker","colleague",
+        "co-resident","neighbor","child","parent","sibling","spouse","kin","muse","crush",
+        "date","sweetheart","me","agent","emergency")){
+      valid("4.0","RELATED;TYPE="+token+":urn:uuid:contact");
+      bad(source("4.0","TEL;TYPE="+token+":123"));
+    }
+    for (String token:List.of("billing","delivery")){
+      valid("4.0","ADR;TYPE=home,"+token+":;;Street;City;;;US");
+      bad(source("4.0","EMAIL;TYPE="+token+":a@example.org"));
+    }
+    for (String token:List.of("ipa","jyut","piny","script;SCRIPT=Latn"))
+      valid("4.0","ADR;ALTID=1:;;Street;City;;;US\r\nADR;ALTID=1;PHONETIC="+token+":;;Road;;;;");
+    for (String token:List.of("high","medium","low"))
+      for (String property:List.of("HOBBY","INTEREST"))
+        valid("4.0",property+";LEVEL="+token+":Cooking");
+    for (String token:List.of("beginner","average","expert"))
+      valid("4.0","EXPERTISE;LEVEL="+token+":Cooking");
+    valid("4.0","BDAY;CALSCALE=gregorian:20240229");
+    valid("4.0","CONTACT-URI;PREF=1:tel:+12025550123\r\nCONTACT-URI:HTTPS://example.test/form");
+    valid("4.0","CONTACT-URI:http://example.test/form\r\nCONTACT-URI;PREF=2:mailto:a@example.test");
+    for (String invalid:List.of("CONTACT-URI:tel:+12025550123",
+        "CONTACT-URI;PREF=1:tel:+12025550123\r\nCONTACT-URI:xmpp:a@example.test",
+        "CONTACT-URI:https://example.test/form\r\nCONTACT-URI:mailto:a@example.test"))
+      bad(source("4.0",invalid));
+  }
+
+  @Test void registeredExtensionValueTypesHaveIndependentBoundaries() {
+    for (String fixture:List.of("boolean:TRUE","date:20240229","date-and-or-time:--0229",
+        "date-time:20240229T120000Z","float:+12.5","integer:42","language-tag:zh-Hant-TW",
+        "text:Cafè\\, tea","time:235960","timestamp:20240229T120000Z","uri:https://example.test/",
+        "utc-offset:-0615")) valid("4.0","X-EXT;VALUE="+fixture);
+    for (String fixture:List.of("boolean:1","date:20230229","date-and-or-time:--0230",
+        "date-time:20240229","float:1e4","integer:42.1","language-tag:en_US",
+        "text:bad\\escape","time:246000","timestamp:--0229T120000Z","uri:/relative",
+        "utc-offset:-2460","unknown:reserved")) bad(source("4.0","X-EXT;VALUE="+fixture));
+  }
 }

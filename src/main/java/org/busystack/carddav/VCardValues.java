@@ -25,7 +25,7 @@ final class VCardValues {
   private static final Set<String> NO_TYPE = Set.of("BEGIN","END","SOURCE","KIND","XML","N",
       "BDAY","ANNIVERSARY","GENDER","MEMBER","PRODID","REV","UID","CLIENTPIDMAP","VERSION",
       "BIRTHPLACE","DEATHPLACE","DEATHDATE","CONTACT-URI","CREATED","GRAMGENDER","LANGUAGE","SOCIALPROFILE");
-  private static final Set<String> TEL_TYPES = Set.of("text","voice","fax","cell","video","pager","textphone");
+  private static final Set<String> TEL_TYPES = Set.of("text","voice","fax","cell","video","pager","textphone","main-number");
   private static final Set<String> RELATED_TYPES = Set.of("contact","acquaintance","friend","met",
       "co-worker","colleague","co-resident","neighbor","child","parent","sibling","spouse","kin",
       "muse","crush","date","sweetheart","me","agent","emergency");
