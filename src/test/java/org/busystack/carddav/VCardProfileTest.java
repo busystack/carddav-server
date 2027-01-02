@@ -147,6 +147,27 @@ class VCardProfileTest {
           .isInstanceOfSatisfying(DavException.class,e->assertThat(e.status()).isEqualTo(415));
   }
 
+  @Test void calendarLinksRetainTheDefaultSelectionAndEveryOtherOccurrence() {
+    for (var entry:Map.of("FBURL","https://cal.example.org/free.ifb","CALURI","https://cal.example.org/main.ics",
+        "CALADRURI","mailto:calendar@example.org").entrySet()) {
+      String name=entry.getKey(),value=entry.getValue(),other=name+":https://example.org/other";
+      String before=name+";TYPE=PREF:"+value+"\r\n"+other;
+      var classic=source("3.0",before);
+      VCardRules.admit(Contact.parse(classic),null);
+      var modern=ContactQuery.convert(classic,"4.0");
+      assertThat(new String(modern,UTF_8)).contains("\r\n"+name+";PREF=1:"+value+"\r\n"+other+"\r\n");
+      assertThat(new String(ContactQuery.convert(modern,"3.0"),UTF_8)).contains("\r\n"+before+"\r\n");
+      for (String invalid:List.of(";PREF",";PREF=1",";TYPE=home",";TYPE=pref,pref"))
+        bad(source("3.0",name+invalid+":"+value));
+      assertThatThrownBy(()->ContactQuery.convert(source("4.0",name+";PREF=2:"+value),"3.0"))
+          .isInstanceOfSatisfying(DavException.class,e->assertThat(e.status()).isEqualTo(415));
+    }
+    String cap="CAPURI;TYPE=pref:https://example.org/calendar";
+    valid("3.0",cap);
+    assertThatThrownBy(()->ContactQuery.convert(source("3.0",cap),"4.0"))
+        .isInstanceOfSatisfying(DavException.class,e->assertThat(e.status()).isEqualTo(415));
+  }
+
   @Test void geographicBoundsAndParameterOrderAreExact() {
     for (String ok:List.of("90,180","-90.00,-180.0","08.2,003.1,10;CRS=WGS84;U=2.5",
         "1,2;u=0;foo=test%20data;foo","-145,270;crs=x-test","0008.2,00003.1,10;crs=x-test"))

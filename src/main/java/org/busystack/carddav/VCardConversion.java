@@ -141,7 +141,7 @@ final class VCardConversion {
         }
         case "PREF" -> {
           if (to4 || !Set.of("1","01").contains(values.getFirst())
-              || !Set.of("ADR","TEL","EMAIL","IMPP").contains(name)) throw conversion();
+              || !Set.of("ADR","TEL","EMAIL","IMPP","FBURL","CALADRURI","CALURI").contains(name)) throw conversion();
           // Add PREF last, as required by the v3 EMAIL grammar.
         }
         case "ENCODING" -> {

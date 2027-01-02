@@ -17,6 +17,7 @@ final class VCardParameters {
       "ORG","CATEGORIES","NOTE","SORT-STRING","AGENT","KEY");
   private static final Set<String> V3_TYPED = Set.of("PHOTO","LOGO","SOUND","ADR","LABEL","TEL","EMAIL",
       "UID","KEY","IMPP");
+  private static final Set<String> V3_CALENDAR = Set.of("FBURL","CALADRURI","CAPURI","CALURI");
   private static final Set<String> V4_LANGUAGE = Set.of("FN","N","NICKNAME","BDAY","ANNIVERSARY","ADR",
       "TITLE","ROLE","LOGO","ORG","RELATED","NOTE","SOUND","BIRTHPLACE","DEATHPLACE","DEATHDATE",
       "EXPERTISE","HOBBY","INTEREST","ORG-DIRECTORY","GRAMGENDER","PRONOUNS","JSPROP");
@@ -33,7 +34,10 @@ final class VCardParameters {
         // RFC 4770 §3 extends the list of TYPE tokens, not the set of parameters.
         if (name.equals("IMPP") && !key.equals("TYPE")) throw invalid();
         if (registered && switch (key) {
-          case "TYPE" -> !V3_TYPED.contains(name);
+          // RFC 2739 §2.3, verified erratum 7914. Calendar references can
+          // designate a default with TYPE=PREF, including v3-only CAPURI.
+          case "TYPE" -> V3_CALENDAR.contains(name) ? values.size()!=1 || !value.equalsIgnoreCase("pref")
+              : !V3_TYPED.contains(name);
           case "LANGUAGE" -> !V3_TEXT.contains(name);
           case "CONTEXT" -> !name.equals("SOURCE") || !value.matches("[A-Za-z0-9-]+");
           case "VALUE" -> Set.of("NAME","PROFILE","GEO","PRODID","UID","URL","VERSION","CLASS").contains(name);

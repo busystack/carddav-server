@@ -171,11 +171,13 @@ be converted to a v3 coordinate pair.
 | CHARSET, ENCODING | Accept UTF-8 in the HTTP Content-Type. Reject inline CHARSET and conflicts between ENCODING=b and VALUE. | Neither parameter is allowed on a v4 property. |
 | CLASS, NAME, PROFILE, SORT-STRING, MAILER, AGENT, CAPURI | Reject conversion. No lossless target mapping is implemented. | Outside the common mapping. |
 | KIND, MEMBER, RELATED, CLIENTPIDMAP, JSPROP, all other non-X properties outside the allowlist | Reject conversion. | Reject conversion. |
-| TYPE, PREF, LANGUAGE | Preserve supported tokens and language. Map TYPE=pref to PREF=1. Reject obsolete ADR type values. | Preserve supported tokens and language. Only rank 1 (1 or 01) on ADR, TEL, EMAIL or IMPP maps to TYPE=PREF. |
+| TYPE, PREF, LANGUAGE | Preserve supported tokens and language. Map TYPE=pref to PREF=1. Reject obsolete ADR type values. | Preserve supported tokens and language. Only rank 1 (1 or 01) on ADR, TEL, EMAIL, IMPP, FBURL, CALURI or CALADRURI maps to TYPE=PREF. |
 | PID, ALTID, JSCOMPS, SORT-AS and other unhandled non-X parameters | Reject conversion. | Reject conversion. |
 | X- properties and parameters | Preserve occurrences and parameter lists when escaping is compatible. | Preserve literal carets, reject embedded quotes or line breaks that v3 cannot encode. |
 
 RFC 4770 §3 permits only TYPE parameters on v3 IMPP, including extension tokens.
+For calendar links RFC 2739 §2.3 and verified erratum 7914 identify the default
+with TYPE=PREF. CAPURI retains this marker in v3 and has no registered v4 mapping.
 For v3 EMAIL the optional PREF flag follows the email type. A v4 EMAIL with
 multiple distinct types cannot preserve them all in that representation.
 Every output is re-admitted in the target grammar before computing its validator.
